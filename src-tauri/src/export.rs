@@ -94,7 +94,7 @@ pub struct Request {
 }
 
 /// 项目树上的一个项目：它自己排好序的待办和排好序的下一级子项目（各自也一样），层数不限
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Group {
     /// 项目路径：子项目是「父项目/子项目」，再往下一样用 / 连起来
     pub project: String,
@@ -251,18 +251,24 @@ impl Document {
 }
 
 /// 按前端给的顺序把要导出的待办读出来，项目树原样留着。导出一条时它不在了要报错；导出项目、工作区时，
-/// 前端排好序之后才被删掉、移走的跳过
+/// 前端排好序之后才被删掉、移走的待办跳过，项目（各级子项目也是）、工作区不在了（前端读完数据之后还要等确认框、
+/// 「另存为」对话框，这期间在外部被删掉、改了名）、待办还在却读不出来时报错，不写出一份少了东西的文件
 pub fn collect(store: &Store, req: &Request) -> Result<Document> {
     let root = match req.scope {
-        Scope::Workspace => Section {
-            project: String::new(),
-            items: Vec::new(),
-            dropped: 0,
-            children: req.groups.iter().map(|g| read_group(store, req, g)).collect::<Result<_>>()?,
-        },
+        Scope::Workspace => {
+            if store.workspace_path(&req.workspace).is_err() {
+                return Err("工作区不存在，可能已被删除或改名".into());
+            }
+            Section {
+                project: String::new(),
+                items: Vec::new(),
+                dropped: 0,
+                children: req.groups.iter().map(|g| read_group(store, req, g)).collect::<Result<_>>()?,
+            }
+        }
         Scope::Project | Scope::Todo => match req.groups.as_slice() {
-            [g] => read_group(store, req, g)?,
-            // 前端读数据时这个项目已经不在了（刚被删掉、改名、移走）
+            [g] if req.scope == Scope::Todo || store.project_path(&req.workspace, &g.project).is_ok() => read_group(store, req, g)?,
+            // 前端读数据时（或之后）这个项目已经不在了（刚被删掉、改名、移走）
             _ => return Err("项目不存在，可能已被删除或移动".into()),
         },
     };
@@ -273,14 +279,23 @@ pub fn collect(store: &Store, req: &Request) -> Result<Document> {
     Ok(doc)
 }
 
-/// 读出项目树上的一个项目和它的各级子项目
+/// 读出项目树上的一个项目和它的各级子项目。导出项目、工作区时：项目不在了报错；待办读不出来时看它还在不在，不在了
+/// （前端读完数据之后才被删掉、移走）跳过，还在（被别的程序独占着、没有读的权限）报错，写明是哪一条
 fn read_group(store: &Store, req: &Request, g: &Group) -> Result<Section> {
+    let label = project_label(&g.project);
+    let project_gone = || store.project_path(&req.workspace, &g.project).is_err();
+    let gone = || format!("项目「{label}」不存在，可能已被删除或移动");
+    if req.scope != Scope::Todo && project_gone() {
+        return Err(gone());
+    }
     let mut section = Section { project: g.project.clone(), items: Vec::new(), dropped: 0, children: Vec::new() };
     for id in &g.ids {
         let item = match Item::read(store, &req.workspace, &g.project, id) {
             Ok(item) => item,
             Err(e) if req.scope == Scope::Todo => return Err(e),
-            Err(_) => continue,
+            Err(_) if project_gone() => return Err(gone()),
+            Err(_) if store.todo_path(&req.workspace, &g.project, id).is_err() => continue,
+            Err(e) => return Err(format!("「{label}」里的待办「{id}」读不出来（{e}）")),
         };
         if item.done && !req.include_done {
             section.dropped += 1;
@@ -3042,6 +3057,119 @@ mod tests {
         // 导出一条待办时它不在了要说；导出项目时只能给一个项目
         assert!(collect(&s, &req(Scope::Todo, true, vec![group("需求", vec!["不在".into()], vec![])])).is_err());
         assert!(collect(&s, &req(Scope::Project, true, vec![])).is_err());
+    }
+
+    /// 放掉之前 path 一直读不出来：Windows 上独占打开着，别处去掉读权限（放掉时还原）
+    struct Unreadable {
+        #[cfg(windows)]
+        _file: fs::File,
+        #[cfg(unix)]
+        path: PathBuf,
+    }
+
+    impl Unreadable {
+        fn new(path: &Path) -> Self {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                Self { _file: fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap() }
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+                Self { path: path.to_path_buf() }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Unreadable {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o644));
+        }
+    }
+
+    fn gone_store(tag: &str) -> (TempDir, Store, Vec<Group>) {
+        let tmp = TempDir::new(tag);
+        let s = Store::new(tmp.0.join("data")).unwrap();
+        s.create_workspace("工作").unwrap();
+        s.create_project("工作", "需求").unwrap();
+        s.create_sub_project("工作", "需求", "前端").unwrap();
+        s.create_sub_project("工作", "需求/前端", "组件").unwrap();
+        let a = s.create_todo("工作", "需求", "甲", "").unwrap();
+        let b = s.create_todo("工作", "需求/前端", "乙", "").unwrap();
+        let c = s.create_todo("工作", "需求/前端/组件", "丙", "").unwrap();
+        let group = |project: &str, ids: Vec<String>, children: Vec<Group>| Group { project: project.into(), ids, children };
+        let tree = vec![group(
+            "需求",
+            vec![a.id],
+            vec![group("需求/前端", vec![b.id], vec![group("需求/前端/组件", vec![c.id], vec![])])],
+        )];
+        (tmp, s, tree)
+    }
+
+    fn gone_req(scope: Scope, groups: Vec<Group>) -> Request {
+        Request { format: Format::Html, path: String::new(), scope, workspace: "工作".into(), include_done: true, groups }
+    }
+
+    /// 导出项目、工作区时，前端读完数据（之后还要等确认框、「另存为」对话框）到真的导出之间，项目、工作区在外部被删掉、
+    /// 改了名：报错，不写出一份「待办 0 条」、少了一章的文件（docs/requirements.md「导出」）
+    #[test]
+    fn collect_fails_when_the_project_or_workspace_is_gone() {
+        let (tmp, s, tree) = gone_store("gone");
+        let ws = s.workspace_path("工作").unwrap();
+        for scope in [Scope::Project, Scope::Workspace] {
+            assert_eq!(collect(&s, &gone_req(scope, tree.clone())).unwrap().count(), 3);
+        }
+        // 导出的项目自己、导出工作区时其中的顶层项目改了名
+        fs::rename(ws.join("需求"), ws.join("需求（改名）")).unwrap();
+        assert_eq!(collect(&s, &gone_req(Scope::Project, tree.clone())).unwrap_err(), "项目不存在，可能已被删除或移动");
+        assert_eq!(collect(&s, &gone_req(Scope::Workspace, tree.clone())).unwrap_err(), "项目「需求」不存在，可能已被删除或移动");
+        fs::rename(ws.join("需求（改名）"), ws.join("需求")).unwrap();
+        // 各级子项目改了名、被删掉：写明是哪个
+        fs::rename(ws.join("需求/前端/组件"), ws.join("需求/前端/组件2")).unwrap();
+        for scope in [Scope::Project, Scope::Workspace] {
+            let err = collect(&s, &gone_req(scope, tree.clone())).unwrap_err();
+            assert_eq!(err, "项目「需求 / 前端 / 组件」不存在，可能已被删除或移动");
+        }
+        fs::remove_dir_all(ws.join("需求/前端/组件2")).unwrap();
+        let err = collect(&s, &gone_req(Scope::Project, tree.clone())).unwrap_err();
+        assert_eq!(err, "项目「需求 / 前端 / 组件」不存在，可能已被删除或移动");
+        // 工作区改了名
+        let moved = tmp.0.join("data").join("工作（改名）");
+        fs::rename(&ws, &moved).unwrap();
+        assert_eq!(collect(&s, &gone_req(Scope::Workspace, tree.clone())).unwrap_err(), "工作区不存在，可能已被删除或改名");
+        assert_eq!(collect(&s, &gone_req(Scope::Project, tree.clone())).unwrap_err(), "项目不存在，可能已被删除或移动");
+        fs::rename(&moved, &ws).unwrap();
+        // 前端读完数据之后才被删掉、移走的待办照旧跳过（导出了几条照实写）
+        let mut tree = tree;
+        tree[0].children[0].children.clear();
+        let a = &tree[0].ids[0];
+        fs::remove_file(s.todo_path("工作", "需求", a).unwrap()).unwrap();
+        for scope in [Scope::Project, Scope::Workspace] {
+            assert_eq!(collect(&s, &gone_req(scope, tree.clone())).unwrap().count(), 1);
+        }
+    }
+
+    /// 待办还在、却读不出来（被别的程序独占着、没有读的权限）：报错，写明是哪一条，不悄悄少导出
+    #[test]
+    fn collect_fails_when_a_todo_cannot_be_read() {
+        let (_tmp, s, tree) = gone_store("unreadable");
+        let id = tree[0].children[0].ids[0].clone();
+        let path = s.todo_path("工作", "需求/前端", &id).unwrap();
+        let hold = Unreadable::new(&path);
+        // 以 root 跑时去掉了读权限也读得出来，这里看不出什么
+        if fs::read(&path).is_ok() {
+            return;
+        }
+        for scope in [Scope::Project, Scope::Workspace] {
+            let err = collect(&s, &gone_req(scope, tree.clone())).unwrap_err();
+            assert!(err.starts_with(&format!("「需求 / 前端」里的待办「{id}」读不出来（读取待办失败：")), "{err}");
+        }
+        drop(hold);
+        assert_eq!(collect(&s, &gone_req(Scope::Project, tree)).unwrap().count(), 3);
     }
 
     #[test]
