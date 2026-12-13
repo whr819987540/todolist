@@ -73,6 +73,12 @@ function inlines(state: EditorState, parent: SyntaxNode, from = parent.from, to 
   return out;
 }
 
+/**
+ * 格子里表格这一层的 \|：同 GFM，先把格子里的 \| 换成 |、再按行内语法解析，所以行内代码、链接地址、图片的说明里的
+ * \| 也显示成 |（行内代码里别的反斜杠照原样）。普通文字里的 \| 是 Escape 节点，不用这个
+ */
+const unescapePipes = (s: string) => s.replace(/\\\|/g, "|");
+
 /** 带格式的行内节点是哪一种（DOM 里就是这个元素） */
 const INLINE_KIND: Record<string, "strong" | "em" | "del" | "mark"> = {
   StrongEmphasis: "strong",
@@ -83,7 +89,8 @@ const INLINE_KIND: Record<string, "strong" | "em" | "del" | "mark"> = {
 
 /** 一个行内节点渲染成什么 */
 function inline(state: EditorState, n: SyntaxNode): Inline[] {
-  const raw = (): Inline[] => [{ kind: "text", text: state.sliceDoc(n.from, n.to) }];
+  const raw = (): Inline[] => [{ kind: "text", text: unescapePipes(state.sliceDoc(n.from, n.to)) }];
+  const target = () => unescapePipes(linkTarget(state, n) ?? "");
   /** 去掉首尾的标记（**、~~、` 等）之后的范围 */
   const inner = (): [number, number] => {
     const first = n.firstChild;
@@ -102,21 +109,21 @@ function inline(state: EditorState, n: SyntaxNode): Inline[] {
     }
     case "InlineCode": {
       const [from, to] = inner();
-      return [{ kind: "code", text: state.sliceDoc(from, to) }];
+      return [{ kind: "code", text: unescapePipes(state.sliceDoc(from, to)) }];
     }
     case "Link": {
       const [open, close] = n.getChildren("LinkMark");
       if (!open || !close) return raw();
-      return [{ kind: "link", url: linkTarget(state, n) ?? "", children: inlines(state, n, open.to, close.from) }];
+      return [{ kind: "link", url: target(), children: inlines(state, n, open.to, close.from) }];
     }
     case "Image": {
       const [open, close] = n.getChildren("LinkMark");
-      const alt = open && close ? state.sliceDoc(open.to, close.from) : "";
-      return [{ kind: "image", src: linkTarget(state, n) ?? "", alt }];
+      const alt = open && close ? unescapePipes(state.sliceDoc(open.to, close.from)) : "";
+      return [{ kind: "image", src: target(), alt }];
     }
     case "Autolink":
     case "URL": {
-      const url = linkTarget(state, n) ?? state.sliceDoc(n.from, n.to);
+      const url = unescapePipes(linkTarget(state, n) ?? state.sliceDoc(n.from, n.to));
       const shown = url.replace(/^<(.*)>$/, "$1");
       return [{ kind: "link", url: shown, children: [{ kind: "text", text: shown }] }];
     }

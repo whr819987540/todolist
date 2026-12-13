@@ -63,6 +63,29 @@ describe("渲染后的表格", () => {
     ]);
   });
 
+  it("行内代码、链接地址、图片的说明和地址里的 \\| 也显示成 |（同 GFM：格子里的 \\| 先按表格这一层换成 |）", () => {
+    const [t] = tablesOf(
+      [
+        "| a | b | c |",
+        "| --- | --- | --- |",
+        "| `x\\|y` | b `\\|` az | **\\|** |",
+        "| [链\\|接](http://x.com/?q=1\\|2) | ![图\\|片](a\\|b.png) | `a\\b` |",
+      ].join("\n"),
+    ).tables;
+    const [r1, r2] = t.model.rows;
+    expect(r1[0].content).toEqual([{ kind: "code", text: "x|y" }]);
+    expect(r1[1].content).toEqual([
+      { kind: "text", text: "b " },
+      { kind: "code", text: "|" },
+      { kind: "text", text: " az" },
+    ]);
+    expect(r1[2].content).toEqual([{ kind: "strong", children: [{ kind: "text", text: "|" }] }]);
+    expect(r2[0].content).toEqual([{ kind: "link", url: "http://x.com/?q=1|2", children: [{ kind: "text", text: "链|接" }] }]);
+    expect(r2[1].content).toEqual([{ kind: "image", src: "a|b.png", alt: "图|片" }]);
+    // 别的反斜杠在行内代码里照原样
+    expect(r2[2].content).toEqual([{ kind: "code", text: "a\\b" }]);
+  });
+
   it("单元格里的 ==高亮== 也渲染，可以和加粗套着用", () => {
     const [t] = tablesOf("| a | b |\n| --- | --- |\n| ==重点== | ==**很**重要== |").tables;
     const [r] = t.model.rows;
