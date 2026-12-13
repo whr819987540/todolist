@@ -1913,43 +1913,9 @@ fn scan_project_for(
     previews: Option<&mut MemCache>,
     want: impl Fn(&TodoMeta) -> bool,
 ) -> Result<Vec<TodoSummary>> {
-    let mut meta = read_meta(dir)?;
-    let files = markdown_files(dir)?;
+    let (meta, files) = reconcile(dir)?;
     // id → 在 files 里的位置；待办多时逐个比对太慢
     let index: HashMap<String, usize> = files.iter().enumerate().map(|(i, (id, _, _))| (id.clone(), i)).collect();
-
-    let mut changed = false;
-    let before = meta.todos.len();
-    let mut seen = HashSet::new();
-    meta.todos
-        .retain(|m| index.contains_key(&m.id) && seen.insert(m.id.clone()));
-    changed |= meta.todos.len() != before;
-
-    for (id, _, md) in &files {
-        if !seen.insert(id.clone()) {
-            continue;
-        }
-        let modified = to_ms(md.modified()).unwrap_or_else(now_ms);
-        let created = to_ms(md.created()).unwrap_or(modified);
-        meta.todos.push(TodoMeta {
-            id: id.clone(),
-            // 自己生成的 id 没有可读性，标题留空让左侧显示正文开头；外部拷进来的文件用文件名当标题
-            title: if is_generated_id(id) { String::new() } else { id.clone() },
-            done: false,
-            created_at: created,
-            updated_at: created,
-            done_at: None,
-            pinned: false,
-            order: None,
-            tags: Vec::new(),
-            priority: 0,
-        });
-        changed = true;
-    }
-    if changed {
-        write_meta(dir, &meta)?;
-    }
-
     let entries: Vec<(&TodoMeta, &PathBuf, &fs::Metadata)> = meta
         .todos
         .iter()
@@ -1994,6 +1960,49 @@ fn scan_project_for(
         .zip(previews_of)
         .map(|((m, _, md), preview)| summary_of(m, to_ms(md.modified()).unwrap_or(0), preview))
         .collect())
+}
+
+/// 读项目目录 dir 的元数据，和目录里实际的 .md 对齐：文件已经不在的、重复的去掉，没登记的（外部放进来的）补登记，
+/// 有变化时写回。是读取时顺带做的：写不回去（.todos.json 是只读的、正被别的程序占着）时不报错，返回对齐后的，
+/// 下次扫描再写——不然侧栏、首页整个加载不出来。返回对齐后的元数据和目录里的正文文件（markdown_files）
+fn reconcile(dir: &Path) -> Result<(MetaFile, Vec<(String, PathBuf, fs::Metadata)>)> {
+    let mut meta = read_meta(dir)?;
+    let files = markdown_files(dir)?;
+    let present: HashSet<&str> = files.iter().map(|(id, _, _)| id.as_str()).collect();
+
+    let before = meta.todos.len();
+    let mut seen = HashSet::new();
+    meta.todos
+        .retain(|m| present.contains(m.id.as_str()) && seen.insert(m.id.clone()));
+    let mut changed = meta.todos.len() != before;
+
+    for (id, _, md) in &files {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let modified = to_ms(md.modified()).unwrap_or_else(now_ms);
+        let created = to_ms(md.created()).unwrap_or(modified);
+        meta.todos.push(TodoMeta {
+            id: id.clone(),
+            // 自己生成的 id 没有可读性，标题留空让左侧显示正文开头；外部拷进来的文件用文件名当标题
+            title: if is_generated_id(id) { String::new() } else { id.clone() },
+            done: false,
+            created_at: created,
+            updated_at: created,
+            done_at: None,
+            pinned: false,
+            order: None,
+            tags: Vec::new(),
+            priority: 0,
+        });
+        changed = true;
+    }
+    if changed {
+        if let Err(e) = write_meta(dir, &meta) {
+            eprintln!("没能补登记 {} 里的待办，下次再试：{e}", dir.display());
+        }
+    }
+    Ok((meta, files))
 }
 
 /// 读回收站里一项的说明；读不出来，或删除的东西已经不在时返回 None
@@ -2532,14 +2541,13 @@ fn read_all<T: Send + Clone + Default>(paths: &[&Path], read: fn(&Path) -> T) ->
     })
 }
 
-/// 读取元数据并定位某条待办；元数据缺这一条时先扫描补登记
+/// 读取元数据并定位某条待办；元数据缺这一条时先对齐、补登记（reconcile，写不回去时用对齐后的）
 fn meta_with_entry(dir: &Path, id: &str) -> Result<(MetaFile, usize)> {
     let meta = read_meta(dir)?;
     if let Some(idx) = meta.find(id) {
         return Ok((meta, idx));
     }
-    scan_project(dir, None)?;
-    let meta = read_meta(dir)?;
+    let (meta, _) = reconcile(dir)?;
     let idx = meta.find(id).ok_or("待办不存在，可能已被删除或移动")?;
     Ok((meta, idx))
 }
@@ -6643,5 +6651,43 @@ mod tests {
         assert!(r.is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "再新的");
         assert!(!tmp.0.join(".a.md.tmp").exists());
+    }
+
+    /// 让项目目录 dir 里的元数据写不进去（同 .todos.json 只读、正被别的程序占着）：把保存时临时文件的位置占成文件夹。
+    /// 返回占位的文件夹，删掉它就又能写了
+    fn block_meta(dir: &Path) -> PathBuf {
+        let block = dir.join(format!(".{META_FILE}.tmp"));
+        fs::create_dir(&block).unwrap();
+        block
+    }
+
+    #[test]
+    fn unwritable_meta_does_not_break_loading() {
+        let (_tmp, s) = store("scan-unwritable");
+        s.create_workspace("w").unwrap();
+        s.create_project("w", "p").unwrap();
+        let t = s.create_todo("w", "p", "已有的", "正文").unwrap();
+        let dir = s.project_path("w", "p").unwrap();
+        let block = block_meta(&dir);
+        let meta_before = fs::read(dir.join(META_FILE)).unwrap();
+        // 外部放进来一个 .md：要补登记，写不进去，工作区、首页照样加载出来，列出的是补登记后的
+        fs::write(dir.join("外部的.md"), "外部放进来的").unwrap();
+        let titles = |s: &Store| {
+            let mut t: Vec<String> = s.load_workspace("w").unwrap().projects[0].todos.iter().map(|t| t.title.clone()).collect();
+            t.sort();
+            t
+        };
+        assert_eq!(titles(&s), ["外部的", "已有的"]);
+        assert_eq!(s.list_workspaces().unwrap()[0].todo_count, 2);
+        assert_eq!(s.read_todo("w", "p", "外部的").unwrap().summary.title, "外部的");
+        assert_eq!(fs::read(dir.join(META_FILE)).unwrap(), meta_before);
+        // 外部删掉了一条：同样照样加载
+        fs::remove_file(dir.join(format!("{}.md", t.id))).unwrap();
+        assert_eq!(titles(&s), ["外部的"]);
+        // 能写了以后，下次扫描时补上
+        fs::remove_dir(&block).unwrap();
+        s.load_workspace("w").unwrap();
+        let ids: Vec<String> = read_meta(&dir).unwrap().todos.into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["外部的"]);
     }
 }
