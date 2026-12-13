@@ -21,8 +21,10 @@ const sum = (id: string, title = id): TodoSummary => ({
   priority: 0,
 });
 
-// 假的数据目录：只有一条待办「工作 / 需求 / A」的正文
-const disk = vi.hoisted(() => ({ content: "", mtime: 1, exists: true }));
+// 假的数据目录：只有一条待办「工作 / 需求 / A」的正文。locked：正文文件被别的程序占着，"write" 写不进去（还能读），
+// "all" 独占着、读也读不出来
+const disk = vi.hoisted(() => ({ content: "", mtime: 1, exists: true, locked: false as false | "write" | "all" }));
+const LOCKED = "另一个程序正在使用此文件，进程无法访问。";
 const mocked = vi.hoisted(() => ({
   api: {
     readTodo: vi.fn(),
@@ -51,13 +53,16 @@ beforeEach(() => {
   disk.content = "原来的\n";
   disk.mtime = 1;
   disk.exists = true;
+  disk.locked = false;
   api.readTodo.mockImplementation(async () => {
     if (!disk.exists) throw "待办不存在，可能已被删除或移动";
+    if (disk.locked === "all") throw `读取待办失败：${LOCKED}`;
     return { content: disk.content, mtime: disk.mtime, encoding: "UTF-8", path: "A.md", summary: sum("A") };
   });
   api.saveTodoContent.mockImplementation(async (_w, _p, _id, text: string, base: number | null, force: boolean) => {
     if (!disk.exists) throw "待办不存在，可能已被删除或移动";
     if (!force && base !== disk.mtime) return { saved: false, mtime: disk.mtime, summary: sum("A") };
+    if (disk.locked) throw `保存失败：${LOCKED}`;
     disk.content = text;
     disk.mtime += 1;
     return { saved: true, mtime: disk.mtime, summary: sum("A") };
@@ -191,6 +196,26 @@ describe("冲突时选「另存为新待办」", () => {
     expect(m.reset).toHaveBeenCalledWith("外部改的\n");
     expect(s.getState().conflict).toBe(false);
   });
+
+  it("另存好了、这一条却读不出来（被别的程序独占着）：编辑区里的不动，之后存盘照常核对；没再改过就离开时不再另存一份", async () => {
+    const m = member();
+    const s = await open(m);
+    s.setContent("我改的\n");
+    writeOutside("外部改的\n");
+    s.windowFocus(true);
+    await settle();
+    disk.locked = "all";
+    expect((await s.saveAsNew(null, "live"))?.title).toBe("A（我的版本）");
+    expect(s.currentDoc()).toBe("我改的\n");
+    expect(s.getState().conflict).toBe(false);
+    // 不是悄悄当成存好了：外部改过的照样认出来，弹出冲突对话框
+    expect(await s.flush()).toBe(false);
+    expect(s.getState().conflict).toBe(true);
+    expect(disk.content).toBe("外部改的\n");
+    close(s, m);
+    await settle();
+    expect(api.createTodo).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("离开时存不上的另存为新待办", () => {
@@ -297,5 +322,70 @@ describe("离开时存不上的另存为新待办", () => {
     api.createTodo.mockImplementation(async (_w, _p, title: string) => sum("新的", title));
     close(s, m);
     await settle();
+  });
+
+  // 从托盘退出、自动更新前存盘时另存好了，却没有退出（别的待办另存也失败、问的时候选了不退出，或者安装程序没能运行）
+  it("从托盘退出时存不上（文件被别的程序占着、写不进去）：另存后这一条换成磁盘上的版本，没退出时之后的修改照常保存", async () => {
+    const m = member();
+    const s = await open(m);
+    s.setContent("我改的\n");
+    disk.locked = "write";
+    expect(await flushBeforeQuit()).toBe("saved");
+    expect(api.createTodo).toHaveBeenCalledTimes(1);
+    expect(api.createTodo).toHaveBeenCalledWith("工作", s.project, "A（我的版本）", "我改的\n", false, from(s));
+    expect(m.notice).toHaveBeenCalledWith("warning", expect.stringContaining("没能保存"), expect.any(Number));
+    expect(m.reset).toHaveBeenCalledWith("原来的\n");
+    expect(s.getState()).toMatchObject({ status: "saved", conflict: false });
+    // 接着改：还写不进去时如实说没存上（Ctrl+S 不能说「已保存」），能写了就存上
+    s.setContent("原来的\n接着改的\n");
+    expect(await s.flush()).toBe(false);
+    expect(m.error).toHaveBeenCalledWith(expect.stringContaining("保存失败"));
+    disk.locked = false;
+    expect(await s.flush()).toBe(true);
+    expect(disk.content).toBe("原来的\n接着改的\n");
+    expect(api.createTodo).toHaveBeenCalledTimes(1);
+  });
+
+  it("从托盘退出时存不上、读也读不出来（被别的程序独占着）：另存后编辑区里的不动，没再改过的不再另存，之后改的照常保存", async () => {
+    const m = member();
+    const s = await open(m);
+    s.setContent("我改的\n");
+    disk.locked = "all";
+    expect(await flushBeforeQuit()).toBe("saved");
+    expect(api.createTodo).toHaveBeenCalledTimes(1);
+    expect(s.currentDoc()).toBe("我改的\n");
+    expect(m.reset).not.toHaveBeenCalled();
+    // 没退出再退一次：没再改过，不再另存一份
+    expect(await flushBeforeQuit()).toBe("saved");
+    expect(api.createTodo).toHaveBeenCalledTimes(1);
+    // 接着改：还写不进去时如实说没存上，能写了就存上
+    s.setContent("我改的\n又改的\n");
+    expect(await s.flush()).toBe(false);
+    disk.locked = false;
+    expect(await s.flush()).toBe(true);
+    expect(disk.content).toBe("我改的\n又改的\n");
+    expect(api.createTodo).toHaveBeenCalledTimes(1);
+  });
+
+  it("从托盘退出时另存了、没退出，之后又改了还存不上：离开时把又改的另存一份，没再改过的不再另存", async () => {
+    const m = member();
+    const s = await open(m);
+    s.setContent("我改的\n");
+    disk.locked = "all";
+    expect(await flushBeforeQuit()).toBe("saved");
+    s.setContent("我改的\n又改的\n");
+    close(s, m);
+    await settle();
+    expect(api.createTodo).toHaveBeenCalledTimes(2);
+    expect(api.createTodo).toHaveBeenLastCalledWith("工作", s.project, "A（我的版本）", "我改的\n又改的\n", false, from(s));
+
+    const m2 = member();
+    const s2 = await open(m2);
+    s2.setContent("我改的\n");
+    expect(await flushBeforeQuit()).toBe("saved");
+    expect(api.createTodo).toHaveBeenCalledTimes(3);
+    close(s2, m2);
+    await settle();
+    expect(api.createTodo).toHaveBeenCalledTimes(3);
   });
 });

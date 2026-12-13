@@ -99,6 +99,11 @@ export class TodoSession {
   private saveError = "";
   /** 正在离开（都关掉了、从托盘退出）：存盘失败不单独提示，和另存的结果一起说 */
   private leaving = false;
+  /**
+   * 已经另存成新待办的标题和正文，这一条还开着、又读不出来、换不成磁盘上的版本时记下（见 takeDiskVersion）：
+   * 之后没再改过的离开时不再另存一份
+   */
+  private rescued: { title: string; content: string } | null = null;
   /** 定时保存：从第一处未保存的修改开始倒计时 */
   private timer = 0;
   /** 这次倒计时从什么时候算起（第一处未保存的修改的时间），没在倒计时时是 0 */
@@ -199,6 +204,7 @@ export class TodoSession {
     this.disposed = false;
     this.loaded = this.loading = this.detached = this.conflicted = this.leaving = false;
     this.saveError = "";
+    this.rescued = null;
     this.content = this.savedContent = "";
     this.mtime = null;
     this.set({ loading: true, loadError: "", status: "saved", conflict: false });
@@ -509,15 +515,7 @@ export class TodoSession {
         return;
       }
       this.carryTo({ workspace: this.workspace, project: this.project }, created.id, position, snap, mode);
-      try {
-        const d = await api.readTodo(this.workspace, this.project, this.id);
-        this.conflicted = false;
-        this.applyDiskContent(d);
-        this.lead?.onSummary(d.summary);
-      } catch {
-        // 这一条在外部被删了等：由外层刷新处理。这里的内容已经在新的那条里了，不再往这一条存（离开时也不再另存）
-        this.detached = true;
-      }
+      await this.takeDiskVersion({ title: this.title, content: mine });
       result = { created, title: newTitle };
     });
     return result;
@@ -537,6 +535,7 @@ export class TodoSession {
       const problem = leaveProblem({
         unsaved: this.isDirty(),
         detached: this.detached,
+        rescued: this.rescued?.title === this.title && this.rescued.content === this.content,
         conflict: this.conflicted,
         error: this.saveError,
       });
@@ -555,9 +554,10 @@ export class TodoSession {
     const m = this.lead;
     if (!m) return false;
     const content = this.content;
+    const title = this.title;
     const here: ProjectAt = { workspace: this.workspace, project: this.project };
     const original = displayTitle(m.summary()).text;
-    const r = await rescueAsNew(this.createNew, here, m.quickTarget(), myVersionTitle(this.title, content), content);
+    const r = await rescueAsNew(this.createNew, here, m.quickTarget(), myVersionTitle(title, content), content);
     // 还开着：从托盘退出时（问用户时可能选了不退出），或者都关掉后马上又打开了
     const open = quitting || this.members.length > 0;
     if (!r.ok) {
@@ -581,25 +581,36 @@ export class TodoSession {
     }
     const position = readEditPosition(this.workspace, this.project, this.id);
     this.carryTo(r.at, r.todo.id, position, snap, readEditorMode(this.workspace, this.project, this.id));
-    if (!open || !problem.conflict) {
-      // 之后不再往这一条存：内容已经在新的那条里了，这一条（还开着时）由外层刷新后关掉
+    if (!open) {
+      // 都关掉了：之后不再往这一条存，内容已经在新的那条里了（这个会话随后就不用了）
       this.detached = true;
     } else {
-      // 还开着：这一条换成外部的版本，没退出（问用户时选了不退出）也不会再另存一份
-      try {
-        const d = await api.readTodo(this.workspace, this.project, this.id);
-        this.conflicted = false;
-        this.set({ conflict: false });
-        this.applyDiskContent(d);
-        m.onSummary(d.summary);
-      } catch {
-        this.detached = true;
-      }
+      // 还开着（没退出：问用户时选了不退出、更新没装上等）：不论是外部改过还是保存失败，这一条都换成磁盘上的版本，
+      // 之后照常编辑、保存（不能标成不再保存：编辑器还开着，之后的修改会悄悄丢掉），再退出时也不会再另存一份
+      await this.takeDiskVersion({ title, content });
     }
     m.notice("warning", rescueNotice(problem, original, here, r), 10);
     // 编辑器可能都已经卸载了，经事件让外层（工作区视图或首页）刷新，列出新的那条
     emitAppEvent("data-changed");
     return true;
+  }
+
+  /**
+   * 这里没存上的修改（rescued：标题和正文）已经另存成了新待办，这一条还开着（冲突时选了「另存为新待办」，从托盘退出时
+   * 另存了、没有退出）：换成磁盘上的版本（外部改过的是外部的版本，保存失败的是磁盘上原来的），之后照常编辑、保存。
+   * 读不出来（被别的程序独占着、在外部被删了等）时编辑区里的不动、照常存盘（存不上的照样提示；外部改过的存盘时照样
+   * 认出来、弹出冲突对话框；在外部被删了的由外层刷新后关掉），记下这些已经另存过了，没再改过就离开时不再另存一份
+   */
+  private async takeDiskVersion(rescued: { title: string; content: string }) {
+    this.conflicted = false;
+    this.set({ conflict: false });
+    try {
+      const d = await api.readTodo(this.workspace, this.project, this.id);
+      this.applyDiskContent(d);
+      this.lead?.onSummary(d.summary);
+    } catch {
+      this.rescued = rescued;
+    }
   }
 
   /** 待办已被删除 / 移走：之后不再保存。撤销记录先按原来的位置留下，由 workspaceState 跟到新位置 */

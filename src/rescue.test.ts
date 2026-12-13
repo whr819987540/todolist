@@ -43,6 +43,15 @@ describe("离开时要不要另存（leaveProblem）", () => {
     expect(leaveProblem({ unsaved: true, detached: true, conflict: true, error: "" })).toBeNull();
   });
 
+  it("没存上的修改已经另存过一份了（之后没再改过）：不再另存", () => {
+    expect(leaveProblem({ unsaved: true, detached: false, rescued: true, conflict: false, error: "拒绝访问" })).toBeNull();
+    expect(leaveProblem({ unsaved: true, detached: false, rescued: true, conflict: true, error: "" })).toBeNull();
+    expect(leaveProblem({ unsaved: true, detached: false, rescued: false, conflict: false, error: "拒绝访问" })).toEqual({
+      conflict: false,
+      error: "拒绝访问",
+    });
+  });
+
   it("正文在外部被改过：按冲突另存", () => {
     expect(leaveProblem({ unsaved: true, detached: false, conflict: true, error: "" })).toEqual({ conflict: true });
   });

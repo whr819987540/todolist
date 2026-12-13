@@ -16,19 +16,24 @@ export interface ProjectAt {
 export type LeaveProblem = { conflict: true } | { conflict: false; error: string };
 
 /**
- * 离开时存完盘，还有没存上的修改就要另存，返回为什么存不上；都存好了、或者这条待办已经改名 / 移走 / 删除
- * （detached，之后不再往它存，内容在操作前存好了）时是 null
+ * 离开时存完盘，还有没存上的修改就要另存，返回为什么存不上；都存好了、这条待办已经改名 / 移走 / 删除
+ * （detached，之后不再往它存，内容在操作前存好了），或者这些修改已经另存过一份了（rescued）时是 null
  */
 export function leaveProblem(o: {
   /** 标题或正文还有没存上的修改 */
   unsaved: boolean;
   detached: boolean;
+  /**
+   * 没存上的这些修改（标题、正文都和那时一样）已经另存成新待办了：从托盘退出时另存了、没有退出，这一条又读不出来、
+   * 换不成磁盘上的版本（见 todoSession.ts 的 takeDiskVersion），之后没再改过
+   */
+  rescued?: boolean;
   /** 正文在外部被改过 */
   conflict: boolean;
   /** 这次存盘失败的原因 */
   error: string;
 }): LeaveProblem | null {
-  if (!o.unsaved || o.detached) return null;
+  if (!o.unsaved || o.detached || o.rescued) return null;
   return o.conflict ? { conflict: true } : { conflict: false, error: o.error || "原因不明" };
 }
 
