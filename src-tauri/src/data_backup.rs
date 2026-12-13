@@ -396,8 +396,32 @@ fn open_data_zip(path: &Path) -> Result<(ZipArchive<File>, Manifest)> {
     }
 }
 
+/// 包里的名字有没标明是 UTF-8 的（多半是用资源管理器等别的软件重新压缩过），整个不恢复。
+/// zip 里的名字没有 UTF-8 标记时，zip 库按 CP437 解码（`name()`），资源管理器按系统的代码页（中文系统是 GBK）写的中文名
+/// 就成了乱码，照样恢复的话工作区、项目、待办都换成乱码的名字；按 GBK 解码又只对中文系统上压缩的才对。
+/// 本软件打包时名字有非 ASCII 字符的总是写 UTF-8 标记（zip 库按名字是不是合法的 UTF-8 决定），只有 ASCII 的两种解码一样。
+/// 认法：原始字节有非 ASCII 的、又不是按 UTF-8 解出来的（没有标记，或者有标记但不是合法的 UTF-8）
+fn check_names(zip: &mut ZipArchive<File>) -> Result<()> {
+    let mut garbled = 0;
+    for i in 0..zip.len() {
+        let f = zip.by_index_raw(i).map_err(|e| format!("读取压缩包失败：{e}"))?;
+        let raw = f.name_raw();
+        if !raw.is_ascii() && std::str::from_utf8(raw) != Ok(f.name()) {
+            garbled += 1;
+        }
+    }
+    if garbled > 0 {
+        return Err(format!(
+            "备份里有 {garbled} 个文件、文件夹的名字没有标明是 UTF-8 编码，中文名会读成乱码，没有恢复。\
+             这份备份多半是用资源管理器等别的软件重新压缩过，请用软件备份出来的原始 zip 恢复"
+        ));
+    }
+    Ok(())
+}
+
 pub fn inspect(path: &Path) -> Result<BackupInfo> {
-    let (_, m) = open_data_zip(path)?;
+    let (mut zip, m) = open_data_zip(path)?;
+    check_names(&mut zip)?;
     Ok(BackupInfo {
         name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         time: m.created_at,
@@ -499,7 +523,8 @@ fn copy_entry(entry: &mut impl Read, out: &mut impl Write, declared: u64) -> io:
     }
 }
 
-/// 解压到 dest（空的临时文件夹）：先把每一项的路径检查一遍，有不安全的、恢复到数据目录 root 后路径会超过 MAX_PATH_CHARS 的
+/// 解压到 dest（空的临时文件夹）：名字没标明是 UTF-8 的（check_names）整个不解压；
+/// 再把每一项的路径检查一遍，有不安全的、恢复到数据目录 root 后路径会超过 MAX_PATH_CHARS 的
 /// （这里的数据目录比备份时的长）整个不解压；第一级只要工作区文件夹和 .state.json，别的不要。按 zip 里登记的大小，
 /// 数据目录所在的盘放不下的也不解压；解压时每一项解出来的不能比登记的多（zip 炸弹），多了就停下，报错（解压了一半的由调用的地方
 /// clean_staging 删掉）。文件、文件夹的修改时间照着说明改回去。
@@ -511,6 +536,7 @@ fn extract(zip: &mut ZipArchive<File>, manifest: &Manifest, dest: &Path, root: &
     let mut plan = Vec::new();
     // 要解压的文件按 zip 里登记的大小一共多少字节
     let mut needed = 0u64;
+    check_names(zip)?;
     // 恢复到数据目录后超过上限的：(包里的路径, 恢复后的长度)
     let mut too_long = Vec::new();
     for i in 0..zip.len() {
@@ -1711,6 +1737,39 @@ mod tests {
         let r = restore_file(&s, &ok, &backups, time(13)).unwrap();
         assert_eq!(r.workspaces, 1);
         assert_eq!(fs::read(s.root().join("工作/需求/大.md")).unwrap().len(), big.len());
+    }
+
+    /// docs/requirements.md「恢复数据 → 安全」：用资源管理器重新压缩过的备份，名字按系统的代码页（GBK）写、没有 UTF-8 标记，
+    /// zip 库按 CP437 读出来是乱码：整个不恢复，说明原因。本软件打包的（中文名有 UTF-8 标记）照常恢复
+    #[test]
+    fn restore_refuses_names_not_marked_as_utf8() {
+        let (tmp, s) = setup("gbk");
+        let backups = default_dir(s.root());
+        // 先用只有 ASCII 的名字打包（zip 库不写 UTF-8 标记），再把名字里的 ABCD 换成 GBK 的「文档」（同样 4 个字节）
+        let zip = tmp.0.join("repacked.zip");
+        zip_with(&zip, &[(MANIFEST_FILE, DATA_MANIFEST), ("work/plan/ABCD.md", b"x"), ("work/plan/b.md", b"y")]);
+        let gbk = encoding_rs::GBK.encode("文档").0.into_owned();
+        assert_eq!(gbk.len(), 4);
+        let mut bytes = fs::read(&zip).unwrap();
+        let mut replaced = 0;
+        while let Some(i) = bytes.windows(4).position(|w| w == b"ABCD") {
+            bytes[i..i + 4].copy_from_slice(&gbk);
+            replaced += 1;
+        }
+        assert_eq!(replaced, 2, "本地文件头和中央目录里各一处");
+        fs::write(&zip, bytes).unwrap();
+        let err = inspect(&zip).unwrap_err();
+        assert!(err.contains("1 个") && err.contains("UTF-8") && err.contains("没有恢复"), "{err}");
+        assert_eq!(restore_file(&s, &zip, &backups, time(12)).unwrap_err(), err);
+        assert!(s.root().join("空的").is_dir() && !s.root().join("work").exists());
+        assert!(!backups.exists(), "不恢复时也不先备份");
+
+        // 本软件打包的：中文名带 UTF-8 标记，照常恢复
+        let ours = tmp.0.join(file_name(time(13)));
+        pack(&s, &ours, time(13)).unwrap();
+        assert!(inspect(&ours).is_ok());
+        restore_file(&s, &ours, &backups, time(14)).unwrap();
+        assert!(s.project_path("工作", "需求/前端").unwrap().is_dir());
     }
 
     /// 按 zip 里登记的大小，数据目录所在的盘放不下时不恢复；不知道剩多少（不是 Windows）时不查
