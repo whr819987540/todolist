@@ -108,6 +108,25 @@ export default async function (t) {
     check(autoSave ? "auto save 开着：窗口失去焦点时保存" : "auto save 关着：失去焦点不保存", t.read("工作/日常/D.md").includes(mark) === autoSave);
   }
 
+  // 保存失败（文件被别的程序占着）：提示原因；之后照定时保存的间隔自动再试（设的 1 秒，至少隔 10 秒），文件放开后不用再打字也能存上
+  const reopenD = async () => {
+    await m.reload();
+    await m.enter("工作");
+    await m.ev(`return await openTodo("工作", "日常", "D")`);
+  };
+  await m.invoke("set_save_options", { autoSave: true, saveDelaySecs: 1 });
+  await reopenD();
+  const lockD = await win.lockFile(t.file("工作/日常/D.md"), 4);
+  await m.clearToasts();
+  const mineL = await m.ev(`const v = view(); v.focus(); v.dispatch({ changes: { from: v.state.doc.length, insert: "\\n文件被占着时加的" } });
+    await sleep(200); return v.state.doc.toString()`);
+  const failToast = await t.until(async () => ((await m.toast()).includes("保存失败") ? await m.toast() : ""));
+  await lockD.released;
+  check("保存失败（文件被别的程序占着）：提示原因", !!failToast, await m.toast());
+  check("文件放开后自动再试，不用再打字也能存上", await t.until(() => t.read("工作/日常/D.md") === mineL, 15_000), t.read("工作/日常/D.md"));
+  await m.invoke("set_save_options", { autoSave: false, saveDelaySecs: 180 });
+  await reopenD();
+
   // 托盘「退出」前保存正在编辑的内容（最后做）
   await m.ev(`const v = view(); v.focus(); v.dispatch({ changes: { from: v.state.doc.length, insert: "\\n退出前加的" } }); return 1`);
   await t.sleep(200);

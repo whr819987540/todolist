@@ -97,6 +97,11 @@ export class TodoSession {
   private conflicted = false;
   /** 最近一次存盘失败的原因（离开时另存的提示里说明） */
   private saveError = "";
+  /**
+   * 存盘失败了、还没存好时是失败的原因（存好了清空）：定时保存（包括失败后的再试）又因为同样的原因失败时不再提示，
+   * 再试至少隔 RETRY_SECS 秒（见 saveDelayMs）
+   */
+  private failure = "";
   /** 正在离开（都关掉了、从托盘退出）：存盘失败不单独提示，和另存的结果一起说 */
   private leaving = false;
   /**
@@ -203,7 +208,7 @@ export class TodoSession {
   private revive() {
     this.disposed = false;
     this.loaded = this.loading = this.detached = this.conflicted = this.leaving = false;
-    this.saveError = "";
+    this.saveError = this.failure = "";
     this.rescued = null;
     this.content = this.savedContent = "";
     this.mtime = null;
@@ -248,10 +253,14 @@ export class TodoSession {
     this.dirtyAt = 0;
   }
 
-  /** 现在的定时保存间隔（ms）：auto save 开着时按设置，关着时 1 小时兜底 */
+  /**
+   * 现在的定时保存间隔（ms）：auto save 开着时按设置，关着时 1 小时兜底。存盘失败了、等着再试时至少隔 RETRY_SECS 秒，
+   * 文件一直写不进去时不会接连地试
+   */
   private saveDelayMs() {
     const o = this.lead?.saveOptions();
-    return (o?.autoSave ? o.saveDelaySecs : FALLBACK_SAVE_SECS) * 1000;
+    const secs = o?.autoSave ? o.saveDelaySecs : FALLBACK_SAVE_SECS;
+    return (this.failure ? Math.max(secs, RETRY_SECS) : secs) * 1000;
   }
 
   /**
@@ -264,7 +273,7 @@ export class TodoSession {
     this.timer = window.setTimeout(
       () => {
         this.timer = 0;
-        this.flush();
+        this.saveAll(true);
       },
       Math.max(0, this.dirtyAt + this.saveDelayMs() - Date.now()),
     );
@@ -277,12 +286,16 @@ export class TodoSession {
     this.schedule();
   }
 
-  /** 更新保存状态；有未保存的修改时按需开始定时保存 */
+  /** 更新保存状态；有未保存的修改时按需开始定时保存，没有了时也不再有存盘失败、等着再试的 */
   private refreshStatus() {
     const dirty = this.isDirty();
     this.set({ status: dirty ? "dirty" : "saved" });
-    if (dirty) this.schedule();
-    else this.stopTimer();
+    if (dirty) {
+      this.schedule();
+    } else {
+      this.failure = "";
+      this.stopTimer();
+    }
   }
 
   private enqueue(job: () => Promise<void>) {
@@ -290,8 +303,10 @@ export class TodoSession {
     return this.chain;
   }
 
-  /** 存正文；返回是否存好了（没有要存的也算），有冲突、保存失败时为 false */
-  saveContent(force = false): Promise<boolean> {
+  /**
+   * 存正文；返回是否存好了（没有要存的也算），有冲突、保存失败时为 false。auto：定时保存（见 saveFailed）
+   */
+  saveContent(force = false, auto = false): Promise<boolean> {
     let ok = true;
     const job = this.enqueue(async () => {
       if (!this.loaded || this.detached) return;
@@ -314,6 +329,7 @@ export class TodoSession {
           r = await api.saveTodoContent(this.workspace, this.project, this.id, text, this.mtime, false);
         }
         if (!r.saved && disk?.content === text) {
+          this.failure = "";
           this.adoptDisk(disk);
           this.lead?.onSummary(disk.summary);
           return;
@@ -327,14 +343,13 @@ export class TodoSession {
         this.savedContent = text;
         this.mtime = r.mtime;
         this.conflicted = false;
+        this.failure = "";
         this.set({ encoding: "UTF-8" });
         this.lead?.onSummary(r.summary);
         this.refreshStatus();
       } catch (e) {
         ok = false;
-        this.saveError = errMsg(e);
-        this.set({ status: "error" });
-        if (!this.leaving) this.lead?.error(`保存失败：${this.saveError}`);
+        this.saveFailed("保存失败", e, auto);
         // 冲突时选了「用我的内容覆盖」却写不进去（文件被别的程序占着等）：冲突还在，对话框再弹出来，可以再选
         if (force && this.conflicted) this.set({ conflict: true });
       }
@@ -342,8 +357,8 @@ export class TodoSession {
     return job.then(() => ok);
   }
 
-  /** 存标题；返回是否存好了（没有要存的也算） */
-  saveTitle(): Promise<boolean> {
+  /** 存标题；返回是否存好了（没有要存的也算）。auto：定时保存（见 saveFailed） */
+  saveTitle(auto = false): Promise<boolean> {
     let ok = true;
     const job = this.enqueue(async () => {
       if (this.detached) return;
@@ -352,26 +367,42 @@ export class TodoSession {
       try {
         const r = await api.setTodoTitle(this.workspace, this.project, this.id, t);
         this.savedTitle = t;
+        this.failure = "";
         this.lead?.onSummary(r);
         this.refreshStatus();
       } catch (e) {
         ok = false;
-        this.saveError = errMsg(e);
-        this.set({ status: "error" });
-        if (!this.leaving) this.lead?.error(`保存标题失败：${this.saveError}`);
+        this.saveFailed("保存标题失败", e, auto);
       }
     });
     return job.then(() => ok);
   }
 
+  /**
+   * 存盘失败（what：提示的开头）：状态栏显示「保存失败」，提示原因。正在离开时不单独提示（和另存的结果一起说）；
+   * 定时保存（auto）又因为和上一次一样的原因失败时也不再提示，免得文件一直被占着时隔一会儿就弹一次，手动保存的照样提示。
+   * 之后照定时保存的间隔再试（至少隔 RETRY_SECS 秒），文件能写了不用再打字也能存上
+   */
+  private saveFailed(what: string, e: unknown, auto: boolean) {
+    const reason = errMsg(e);
+    const repeated = auto && reason === this.failure;
+    this.saveError = this.failure = reason;
+    this.set({ status: "error" });
+    if (!this.leaving && !repeated) this.lead?.error(`${what}：${reason}`);
+    this.schedule();
+  }
+
   /** 立即存标题和正文（先记下各编辑器的编辑位置），返回是否都存好了 */
-  flush = async (): Promise<boolean> => {
+  flush = (): Promise<boolean> => this.saveAll(false);
+
+  /** 存标题和正文（先记下各编辑器的编辑位置），返回是否都存好了；auto：定时保存（包括失败后的再试） */
+  private async saveAll(auto: boolean): Promise<boolean> {
     this.stopTimer();
     for (const m of this.members) m.savePosition();
-    const title = this.saveTitle();
-    const content = this.saveContent();
+    const title = this.saveTitle(auto);
+    const content = this.saveContent(false, auto);
     return (await title) && (await content);
-  };
+  }
 
   /** 编辑器里的正文改了（输入法组合中的不算，上屏后才报告） */
   setContent(text: string) {
@@ -652,6 +683,12 @@ export class TodoSession {
  * 免得程序在托盘里挂好几天、改了的内容一直只在内存里。auto save 开着时按设置的间隔（不超过 1 小时）
  */
 export const FALLBACK_SAVE_SECS = 3600;
+
+/**
+ * 存盘失败后再试（照定时保存的间隔）至少隔这么久（秒）：auto save 设成了 1 秒、文件又一直被别的程序占着时，
+ * 不会接连地试
+ */
+const RETRY_SECS = 10;
 
 /**
  * 保存时修改时间对不上、磁盘上的正文却没变（外部只是重写了一遍）时，记下新的修改时间再存，最多再试这么多次：

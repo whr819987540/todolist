@@ -233,6 +233,103 @@ describe("保存时发现文件在外部被写过", () => {
   });
 });
 
+// 「待办内容 → 保存方式」：保存失败（文件被别的程序占着等）时提示原因，之后照定时保存的间隔自动再试（至少隔 10 秒），
+// 文件能写了不用再打字也能存上；自动再试又因为同样的原因失败时不再提示，手动保存失败时照样提示
+describe("保存失败后自动再试", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+  const fakeTimers = () => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+
+  it("auto save 开着：照设置的间隔再试，至少隔 10 秒；能写了就存上，不用再打字", async () => {
+    const m = { ...member(), saveOptions: () => ({ autoSave: true, saveDelaySecs: 1 }) };
+    const s = await open(m);
+    fakeTimers();
+    disk.locked = "write";
+    s.setContent("我改的\n");
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(api.saveTodoContent).toHaveBeenCalledTimes(1);
+    expect(m.error).toHaveBeenCalledTimes(1);
+    expect(s.getState().status).toBe("error");
+    // 设置的是 1 秒，再试不会接连地试
+    await vi.advanceTimersByTimeAsync(9000);
+    expect(api.saveTodoContent).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(api.saveTodoContent).toHaveBeenCalledTimes(2);
+    // 自动再试又因为同样的原因失败：不再提示，状态栏照样是「保存失败」
+    expect(m.error).toHaveBeenCalledTimes(1);
+    expect(s.getState().status).toBe("error");
+    // 手动保存（Ctrl+S）失败照样提示
+    expect(await s.flush()).toBe(false);
+    expect(m.error).toHaveBeenCalledTimes(2);
+    disk.locked = false;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(disk.content).toBe("我改的\n");
+    expect(s.getState().status).toBe("saved");
+    // 存好了就不再试；之后的修改照设置的间隔保存
+    const n = api.saveTodoContent.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(api.saveTodoContent).toHaveBeenCalledTimes(n);
+    s.setContent("我改的\n又改的\n");
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(disk.content).toBe("我改的\n又改的\n");
+  });
+
+  it("auto save 关着：Ctrl+S 或 1 小时的兜底保存失败后，隔 1 小时再试", async () => {
+    const m = member();
+    const s = await open(m);
+    fakeTimers();
+    disk.locked = "write";
+    s.setContent("我改的\n");
+    expect(await s.flush()).toBe(false);
+    disk.locked = false;
+    await vi.advanceTimersByTimeAsync(3599_000);
+    expect(disk.content).toBe("原来的\n");
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(disk.content).toBe("我改的\n");
+    // 兜底保存失败也一样
+    disk.locked = "write";
+    s.setContent("我改的\n又改的\n");
+    await vi.advanceTimersByTimeAsync(3600_000);
+    expect(s.getState().status).toBe("error");
+    disk.locked = false;
+    await vi.advanceTimersByTimeAsync(3600_000);
+    expect(disk.content).toBe("我改的\n又改的\n");
+  });
+
+  it("存不上的另存成新待办、这一条换成了磁盘上的版本（从托盘退出时没退出）：之后的修改照设置的间隔保存，存不上照样提示", async () => {
+    const m = { ...member(), saveOptions: () => ({ autoSave: true, saveDelaySecs: 1 }) };
+    const s = await open(m);
+    s.setContent("我改的\n");
+    disk.locked = "write";
+    expect(await flushBeforeQuit()).toBe("saved");
+    expect(s.currentDoc()).toBe("原来的\n");
+    fakeTimers();
+    s.setContent("原来的\n接着改的\n");
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(api.saveTodoContent).toHaveBeenCalledTimes(2);
+    expect(m.error).toHaveBeenCalledWith(expect.stringContaining("保存失败"));
+    disk.locked = false;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(disk.content).toBe("原来的\n接着改的\n");
+  });
+
+  it("标题存不上：同样再试", async () => {
+    const m = { ...member(), saveOptions: () => ({ autoSave: true, saveDelaySecs: 1 }) };
+    const s = await open(m);
+    fakeTimers();
+    api.setTodoTitle.mockImplementationOnce(async () => {
+      throw `保存元数据失败：${LOCKED}`;
+    });
+    s.setTitle("新标题");
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(m.error).toHaveBeenCalledWith(expect.stringContaining("保存标题失败"));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(api.setTodoTitle).toHaveBeenCalledTimes(2);
+    expect(s.getState().status).toBe("saved");
+  });
+});
+
 describe("冲突对话框里选的没做成", () => {
   /** 打开着、正文改了没保存，外部又改了，弹出了冲突对话框 */
   async function conflicted(m: Member) {
