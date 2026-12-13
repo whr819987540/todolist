@@ -1543,17 +1543,23 @@ fn starts_with_ci(s: &str, prefix: &str) -> bool {
     s.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix))
 }
 
-/// data: 只能用在 &lt;img&gt; 上、只能是图片；HTML 写的 &lt;img&gt; 里相对路径的本地图片嵌进去（找不到时原样留着）。
-/// 绝对路径（盘符、`/` 或 `\` 开头的，包括 `\\服务器\共享` 这样的网络路径）、别的协议的不读，原样交给 ammonia
+/// data: 只能用在 &lt;img&gt; 上、只能是图片；HTML 写的 &lt;img&gt; 里相对路径的本地图片嵌进去（找不到时原样留着），网上的
+/// （http、https）原样留着。别的地址不认，去掉：绝对路径（盘符、`/` 或 `\` 开头的，包括 `\\服务器\共享`、`//服务器/共享`
+/// 这样的网络路径，用 %3A、%5C 这类转义写成的也算）、`file:` 和别的协议的。绝对路径不能原样留着：看导出的 HTML、
+/// 打印 PDF（WebView2 从临时文件夹里的 .html 加载）时，浏览器会自己去读本机的文件、连那台电脑（Windows 上把 `\\服务器\…`、
+/// `//服务器/…` 当成 file://服务器/…，可能把登录凭据发过去）
 fn filter_attribute<'u>(element: &str, attribute: &str, value: &'u str, dir: &Path) -> Option<Cow<'u, str>> {
     let data = starts_with_ci(value.trim_start(), "data:");
     if element == "img" && attribute == "src" {
-        if data {
-            return starts_with_ci(value.trim_start(), "data:image/").then_some(Cow::Borrowed(value));
-        }
         let v = value.trim();
-        if v.starts_with(['/', '\\']) || v.contains(':') {
+        if data {
+            return starts_with_ci(v, "data:image/").then_some(Cow::Borrowed(value));
+        }
+        if starts_with_ci(v, "http:") || starts_with_ci(v, "https:") {
             return Some(Cow::Borrowed(value));
+        }
+        if !is_relative(value) {
+            return None;
         }
         return Some(match load_image(value, dir) {
             Image::Embedded(uri) => Cow::Owned(uri),
@@ -1561,6 +1567,20 @@ fn filter_attribute<'u>(element: &str, attribute: &str, value: &'u str, dir: &Pa
         });
     }
     (!data).then_some(Cow::Borrowed(value))
+}
+
+/// HTML 写的 &lt;img&gt; 的地址是不是相对路径（相对于 .md 所在的文件夹，`..` 往上的也算）：浏览器把它当成相对于导出的文件的
+/// 地址，Windows 也把它当成相对于那个文件夹的路径，读不到别的盘、连不到别的电脑。不能有 :（盘符、`C:a.png` 这样相对于
+/// 某个盘当前目录的、`file:` 这类协议、NTFS 的数据流），不能以 / 或 \ 开头（根目录，`\\服务器\共享`、`//服务器/共享`、
+/// `\\?\` 这样的网络路径、设备路径）。浏览器解析地址时先去掉首尾的控制字符、空格和中间的 tab、换行，这里同样去掉再看；
+/// 读图片时还会试 %3A、%5C 这类转义还原以后的路径（见 local_path），还原以后也要是相对路径
+fn is_relative(src: &str) -> bool {
+    fn plain(s: &str) -> bool {
+        let s: String = s.chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect();
+        let s = s.trim_matches(|c: char| c <= ' ' || c.is_whitespace());
+        !s.is_empty() && !s.starts_with(['/', '\\']) && !s.contains(':')
+    }
+    plain(src) && percent_encoding::percent_decode_str(src).decode_utf8().map_or(true, |d| plain(&d))
 }
 
 // ---------------------------------------------------------------------------
@@ -2296,6 +2316,113 @@ mod tests {
         let text = format!("<img src=\"图.png\">\n\n<img src=\"{}\">\n\n<img src=\"\\\\host\\share\\图.png\">\n", abs.display());
         let html = markdown(&text, &dir, "t-");
         assert_eq!(html.matches("src=\"data:image/png;base64,").count(), 1, "{html}");
+    }
+
+    /// HTML 写的 &lt;img&gt; 的地址只认相对路径：用 %2F、%5C、%3A 这类转义写成的绝对路径、网络路径还原以后也不是相对路径，
+    /// 不读（docs/requirements.md「导出 → 图片」）；绝对路径的地址去掉，免得看导出的 HTML、打印 PDF 时浏览器自己去读本机的
+    /// 文件、连别的电脑。相对路径往上（`..`）的照样嵌进去，找不到的原样留着
+    #[test]
+    fn html_img_escaped_absolute_paths_are_not_read() {
+        let tmp = TempDir::new("html-img-esc");
+        let dir = tmp.0.join("工作区").join("项目");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(tmp.0.join("私密.png"), PNG).unwrap();
+        fs::write(tmp.0.join("工作区").join("上一级.png"), PNG).unwrap();
+        let data = "src=\"data:image/png;base64,";
+        // 这台电脑上真的在的绝对路径（Linux 上是 /tmp/…）：/ 全写成 %2F、只把开头的写成 %2F、写成 %2f、前面加个转义的空格
+        let abs = tmp.0.join("私密.png").to_string_lossy().into_owned();
+        let all = abs.replace('/', "%2F");
+        let lead = format!("%2F{}", &abs[1..]);
+        for src in [all.clone(), lead, all.replace("%2F", "%2f"), format!("%20{all}"), format!("%09{all}")] {
+            let html = markdown(&format!("<img src=\"{src}\" alt=\"x\">\n"), &dir, "t-");
+            assert!(!html.contains(data), "{src}：{html}");
+            assert!(!html.contains("src="), "绝对路径的地址去掉：{src}：{html}");
+        }
+        // Windows 的盘符、网络路径、根目录（在 Linux 上读不到，看的是地址有没有被去掉）
+        for src in [
+            "C%3A%5CUsers%5Cme%5C私密.png",
+            "C%3a/Users/me/私密.png",
+            "C%3A私密.png",
+            "%5C%5Chost%5Cshare%5Cx.png",
+            "%5C%5C%3F%5CC%3A%5Cx.png",
+            "%2F%2Fhost%2Fshare%2Fx.png",
+            "%2F%5Chost%5Cx.png",
+            "%5Cfoo.png",
+            "%2Ffoo.png",
+            "%20%5C%5Chost%5Cx.png",
+            "\\\\host\\share\\x.png",
+            "//host/share/x.png",
+            "/\\host/x.png",
+            "\\/host/x.png",
+            "/foo.png",
+            "\\foo.png",
+            " //host/x.png",
+            "&#9;//host/x.png",
+            "/&#9;/host/x.png",
+            "&#1;//host/x.png",
+            "file:///C:/Users/me/私密.png",
+            "file://host/share/x.png",
+            "FILE:%2F%2Fhost/x.png",
+            "a.png:secret",
+        ] {
+            let html = markdown(&format!("<img src=\"{src}\" alt=\"x\">\n"), &dir, "t-");
+            assert!(!html.contains("src="), "{src}：{html}");
+            assert!(html.contains("alt=\"x\""), "图片还在，只是没有地址：{src}：{html}");
+        }
+        // 相对路径：往上的（.. 写成转义的也一样）照样嵌进去，找不到的、没有转义的原样留着
+        for src in ["../上一级.png", "..%2F上一级.png", "%2E%2E/上一级.png", "./../上一级.png"] {
+            let html = markdown(&format!("<img src=\"{src}\">\n"), &dir, "t-");
+            assert_eq!(html.matches(data).count(), 1, "{src}：{html}");
+        }
+        let html = markdown("<img src=\"没有.png\"> <img src=\"a%20b/没有.png\">\n", &dir, "t-");
+        assert!(html.contains("src=\"没有.png\"") && html.contains("src=\"a%20b/没有.png\""), "{html}");
+        // 网上的图片原样留着
+        let html = markdown("<img src=\"https://example.com/a.png\"> <img src=\"HTTP://example.com/b.png\">\n", &dir, "t-");
+        assert!(html.contains("src=\"https://example.com/a.png\"") && html.contains("src=\"HTTP://example.com/b.png\""), "{html}");
+    }
+
+    /// 地址是不是相对路径：浏览器（看导出的 HTML、打印 PDF 的 WebView2）和 Windows 都把它当成相对于 .md 所在文件夹的地址
+    #[test]
+    fn relative_paths_are_told_apart() {
+        for p in ["图.png", ".assets/T1/a b.png", "../图片/a.png", "..\\图片\\a.png", "a%20b.png", "%E5%9B%BE.png", "..%2F..%2Fa.png", "100%.png"] {
+            assert!(is_relative(p), "{p}");
+        }
+        for p in [
+            "",
+            "  ",
+            "/a.png",
+            "\\a.png",
+            "//host/a.png",
+            "\\\\host\\a.png",
+            "/\\host/a.png",
+            "\\/host/a.png",
+            "C:\\a.png",
+            "C:/a.png",
+            "C:a.png",
+            "c:",
+            "file:///C:/a.png",
+            "https://example.com/a.png",
+            "a.png:stream",
+            // 浏览器解析地址时去掉首尾的控制字符、空格和中间的 tab、换行
+            " /a.png",
+            "\t//host/a.png",
+            "\u{1}//host/a.png",
+            "/\t/host/a.png",
+            "/\n/host/a.png",
+            // %3A、%5C、%2F 这类转义还原以后
+            "%2Fetc%2Fa.png",
+            "%2fa.png",
+            "%5Ca.png",
+            "%5C%5Chost%5Ca.png",
+            "%2F%2Fhost%2Fa.png",
+            "C%3A%5Ca.png",
+            "C%3Aa.png",
+            "%20%2Fa.png",
+            "%09%5C%5Chost%5Ca.png",
+            "%01%2F%2Fhost%2Fa.png",
+        ] {
+            assert!(!is_relative(p), "{p:?}");
+        }
     }
 
     #[test]
