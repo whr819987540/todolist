@@ -1,5 +1,5 @@
 import { DownloadOutlined, FolderOpenOutlined, UploadOutlined } from "@ant-design/icons";
-import { App as AntApp, Button, Checkbox, Input, InputNumber, Switch } from "antd";
+import { App as AntApp, Button, Checkbox, Input, Switch } from "antd";
 import { useCallback, useEffect, useState } from "react";
 import { api, errMsg } from "../../api";
 import { autoBackupStatusText, backupDoneText } from "../../dataBackup";
@@ -7,6 +7,7 @@ import { useAppEvent } from "../../hooks";
 import { AUTO_BACKUP_KEEP_LIMITS, useSettings } from "../../settings";
 import type { AutoBackupStatus } from "../../types";
 import { useDataRestore } from "./dataRestore";
+import KeepInput from "./KeepInput";
 
 type AutoBackupOptions = Parameters<typeof api.setAutoBackup>[0];
 
@@ -140,15 +141,7 @@ export default function DataBackupSettings({ webdavConfigured }: { webdavConfigu
       <div className="setting-item">
         <div className="setting-row">
           <span>保留最近</span>
-          <InputNumber
-            className="auto-backup-keep"
-            size="small"
-            min={AUTO_BACKUP_KEEP_LIMITS.min}
-            max={AUTO_BACKUP_KEEP_LIMITS.max}
-            precision={0}
-            value={s.autoBackupKeep}
-            onChange={(v) => v != null && v !== s.autoBackupKeep && setAuto({ keep: v })}
-          />
+          <KeepInput value={s.autoBackupKeep} onCommit={(keep) => setAuto({ keep })} />
           <span>份</span>
           {s.autoBackupKeep !== info.defaults.autoBackupKeep && (
             <Button type="link" size="small" onClick={() => setAuto({ keep: info.defaults.autoBackupKeep })}>
@@ -158,6 +151,7 @@ export default function DataBackupSettings({ webdavConfigured }: { webdavConfigu
         </div>
         <div className="setting-desc">
           每次自动备份后删掉多出来的最旧的（{AUTO_BACKUP_KEEP_LIMITS.min}–{AUTO_BACKUP_KEEP_LIMITS.max} 份）；恢复前的那份（…-恢复前.zip）不算、不删。
+          改了以后按回车或离开输入框时生效。
         </div>
         <Checkbox
           className="auto-backup-webdav"
@@ -174,3 +168,4 @@ export default function DataBackupSettings({ webdavConfigured }: { webdavConfigu
     </>
   );
 }
+

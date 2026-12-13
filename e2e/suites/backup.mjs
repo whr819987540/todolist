@@ -365,10 +365,38 @@ export default async function (t) {
   check("快速记录小窗再弹出时列出恢复后的项目", !groupsAfter.includes("临时") && groupsAfter.includes("工作"), groupsAfter);
 
   // ----- 自动备份：保留份数、数据没变时跳过、失败时写明原因 -----
+  // 「保留最近几份」打字时不存（输入到一半的数存了就马上检查、按它删旧备份），按回车、离开输入框、关掉设置时才存
+  const keepNow = () => settingsFile().autoBackupKeep;
+  const typeKeep = async (text) => {
+    await m.ev(`const i = document.querySelector(".auto-backup-keep input"); i.focus(); i.select(); await sleep(100); return 1`);
+    await m.type(text);
+  };
   await m.openSettings("备份与恢复");
-  await m.ev(`const i = document.querySelector(".auto-backup-keep input"); i.focus(); i.select(); setInput(i, "2"); await sleep(300); i.blur(); return 1`);
-  await t.until(() => settingsFile().autoBackupKeep === 2);
-  check("「保留最近几份」存在设置文件里", settingsFile().autoBackupKeep === 2, settingsFile());
+  const keepBefore = keepNow();
+  await typeKeep("2");
+  await t.sleep(1500);
+  const keepTyping = keepNow();
+  await m.type("0");
+  await t.sleep(500);
+  const keepTyped = keepNow();
+  await m.press("Enter");
+  await t.until(() => keepNow() === 20);
+  check(
+    "「保留最近几份」把 10 改成 20：打字时不存（先打出的 2 不存），按回车才存",
+    keepBefore === 10 && keepTyping === 10 && keepTyped === 10 && keepNow() === 20,
+    { keepBefore, keepTyping, keepTyped, now: keepNow() },
+  );
+  await typeKeep("3");
+  await t.sleep(500);
+  const keepBeforeBlur = keepNow();
+  await m.ev(`document.querySelector(".auto-backup-keep input").blur(); return 1`);
+  await t.until(() => keepNow() === 3);
+  check("离开输入框时存", keepBeforeBlur === 20 && keepNow() === 3, { keepBeforeBlur, now: keepNow() });
+  // 打完没离开输入框就按 Esc 关掉设置：也存上
+  await typeKeep("2");
+  await m.press("Escape");
+  await t.until(() => keepNow() === 2);
+  check("「保留最近几份」存在设置文件里（没离开输入框就关掉设置也存上）", keepNow() === 2, settingsFile());
   await m.closeModal();
   // 备份目录里换成三份很久以前的（最新的一份就是恢复用的那份，数据和它一样）
   for (const n of auto()) rmSync(join(BK, n));
