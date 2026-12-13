@@ -491,12 +491,18 @@ fn ipv4_net(entry: &str) -> Option<(u32, u32)> {
 // 地址处理与响应解析
 // ---------------------------------------------------------------------------
 
-/// 服务地址，统一以 / 结尾
+/// 服务地址，统一以 / 结尾。地址里不能带「用户名:密码@」：配置连同地址明文存在 .webdav.json 里，密码只该在凭据管理器里
+/// （提示里也不带上地址，免得把密码显示出来）
 fn base_url(url: &str) -> Result<Url> {
     let invalid = || "WebDAV 地址格式不正确，应以 http:// 或 https:// 开头，例如 https://dav.jianguoyun.com/dav/".to_string();
     let mut url = Url::parse(url.trim()).map_err(|_| invalid())?;
     if !matches!(url.scheme(), "http" | "https") || url.cannot_be_a_base() || url.host_str().is_none() {
         return Err(invalid());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("WebDAV 地址里不要写用户名和密码（地址里 @ 和它前面的部分），请去掉，分别填到「用户名」「密码」里：\
+                    密码只存在 Windows 凭据管理器里，写在地址里会被明文存进设置文件"
+            .into());
     }
     if !url.path().ends_with('/') {
         let path = format!("{}/", url.path());
@@ -743,6 +749,12 @@ mod tests {
     fn rejects_bad_config() {
         assert!(base_url("dav.jianguoyun.com/dav/").is_err());
         assert!(base_url("ftp://example.com/").is_err());
+        // 地址里带着用户名、密码：不收，提示里也不带出密码
+        for url in ["https://me%40qq.com:s3cret@dav.jianguoyun.com/dav/", "https://me@dav.jianguoyun.com/dav/", "http://:s3cret@nas:5005/"] {
+            let err = base_url(url).unwrap_err();
+            assert!(err.contains("用户名和密码") && !err.contains("s3cret"), "{url}：{err}");
+        }
+        assert!(base_url("https://dav.jianguoyun.com/dav/@备份/").is_ok(), "路径里的 @ 不算");
         assert!(dir_segments("a/../b").is_err());
         let config = WebDavConfig {
             url: "  ".into(),
@@ -757,6 +769,22 @@ mod tests {
                 dir: "a/b".into()
             }
         );
+    }
+
+    /// docs/requirements.md「设置备份」：WebDAV 密码不写进任何文件。地址里带着密码的配置存不进 .webdav.json，
+    /// 测试连接、连接时也不收
+    #[test]
+    fn credentials_in_the_url_are_not_saved() {
+        let root = std::env::temp_dir().join(format!("todolist-webdav-creds-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let store = WebDavStore::load(&root, "todolist-test-unused");
+        let config = WebDavConfig { url: "https://me:s3cret@dav.example.com/dav/".into(), username: String::new(), dir: "TodoList".into() };
+        // 没给新密码：不碰凭据管理器，直接因为地址不对存不了
+        assert!(store.save(&config, None).unwrap_err().contains("用户名和密码"));
+        assert!(!root.join(CONFIG_FILE).exists());
+        assert_eq!(store.get(), WebDavConfig::default());
+        assert!(WebDav::new(&config, "").is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
