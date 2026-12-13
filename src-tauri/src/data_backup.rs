@@ -20,7 +20,7 @@ use crate::webdav::WebDav;
 use chrono::{DateTime, Local, TimeZone};
 use serde::Serialize;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -440,14 +440,77 @@ fn too_long_to_restore(root: &Path, item: &str, n: usize, count: usize) -> Strin
     )
 }
 
+/// 数据目录所在的盘还剩多少字节；不知道时（不是 Windows、查不到）是 None
+#[cfg(windows)]
+fn free_space(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    // 网络盘（\\服务器\共享\…）要以 \ 结尾，本地的加上也行
+    let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    if wide.last() != Some(&(b'\\' as u16)) {
+        wide.push(b'\\' as u16);
+    }
+    wide.push(0);
+    let mut free = 0u64;
+    // SAFETY：wide 以 0 结尾；只要调用者能用的剩余空间，别的两个输出传空指针
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+    (ok != 0).then_some(free)
+}
+
+#[cfg(not(windows))]
+fn free_space(_dir: &Path) -> Option<u64> {
+    None
+}
+
+/// 字节数在提示里的写法
+fn size_text(n: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    if n >= 1024 * 1024 * 1024 {
+        format!("{:.1} GB", n as f64 / MB / 1024.0)
+    } else {
+        format!("{:.1} MB", n as f64 / MB)
+    }
+}
+
+/// 备份里的文件按 zip 里登记的大小一共要 needed 字节，数据目录所在的盘只剩 free 字节（不知道剩多少时不查）时放不下就不恢复
+fn check_room(needed: u64, free: Option<u64>) -> Result<()> {
+    match free {
+        Some(free) if needed > free => Err(format!(
+            "备份里的文件解压出来一共有 {}，数据目录所在的盘只剩 {}，放不下，没有恢复。请先腾出空间再恢复",
+            size_text(needed),
+            size_text(free)
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// 把包里的一项解压到 out：解出来的不能比 zip 里登记的大小 declared 多（登记得很小、解出来很大的会把盘写满），
+/// 多了就报错、不再往下解。正好解到登记的大小时再读一下，让 zip 库在读到末尾时核对 CRC
+fn copy_entry(entry: &mut impl Read, out: &mut impl Write, declared: u64) -> io::Result<()> {
+    io::copy(&mut entry.by_ref().take(declared), out)?;
+    let mut more = [0u8; 1];
+    loop {
+        match entry.read(&mut more) {
+            Ok(0) => return Ok(()),
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "解压出来的比压缩包里登记的大小大")),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// 解压到 dest（空的临时文件夹）：先把每一项的路径检查一遍，有不安全的、恢复到数据目录 root 后路径会超过 MAX_PATH_CHARS 的
-/// （这里的数据目录比备份时的长）整个不解压；第一级只要工作区文件夹和 .state.json，别的不要。文件、文件夹的修改时间照着说明改回去。
+/// （这里的数据目录比备份时的长）整个不解压；第一级只要工作区文件夹和 .state.json，别的不要。按 zip 里登记的大小，
+/// 数据目录所在的盘放不下的也不解压；解压时每一项解出来的不能比登记的多（zip 炸弹），多了就停下，报错（解压了一半的由调用的地方
+/// clean_staging 删掉）。文件、文件夹的修改时间照着说明改回去。
 /// 解压到的临时文件夹在数据目录里、路径比 root 长 30 多个字符，可以超过 260：std 在 Windows 上打开、新建、改名时
 /// 都会把长路径换成 `\\?\` 开头的写法
 fn extract(zip: &mut ZipArchive<File>, manifest: &Manifest, dest: &Path, root: &Path) -> Result<()> {
     let unsafe_path = |name: &str| format!("备份里有不安全的路径「{name}」，备份文件可能损坏或被改过，没有恢复");
     // (序号, 包里的路径, 解压到哪里, 是不是文件夹)
     let mut plan = Vec::new();
+    // 要解压的文件按 zip 里登记的大小一共多少字节
+    let mut needed = 0u64;
     // 恢复到数据目录后超过上限的：(包里的路径, 恢复后的长度)
     let mut too_long = Vec::new();
     for i in 0..zip.len() {
@@ -465,14 +528,18 @@ fn extract(zip: &mut ZipArchive<File>, manifest: &Manifest, dest: &Path, root: &
                 too_long.push((name.clone(), n));
             }
             let path = parts.iter().fold(dest.to_path_buf(), |p, part| p.join(part));
+            if !f.is_dir() {
+                needed = needed.saturating_add(f.size());
+            }
             plan.push((i, name, path, f.is_dir()));
         }
     }
     if let Some((item, n)) = too_long.iter().max_by_key(|(_, n)| *n) {
         return Err(too_long_to_restore(root, item, *n, too_long.len()));
     }
+    check_room(needed, free_space(root))?;
     let failed = |e: io::Error| format!("解压备份失败：{e}");
-    for (i, _, path, dir) in &plan {
+    for (i, name, path, dir) in &plan {
         if *dir {
             fs::create_dir_all(path).map_err(failed)?;
             continue;
@@ -481,8 +548,15 @@ fn extract(zip: &mut ZipArchive<File>, manifest: &Manifest, dest: &Path, root: &
             fs::create_dir_all(parent).map_err(failed)?;
         }
         let mut f = zip.by_index(*i).map_err(|e| format!("读取压缩包失败：{e}"))?;
+        let declared = f.size();
         let mut out = File::create(path).map_err(failed)?;
-        io::copy(&mut f, &mut out).map_err(failed)?;
+        copy_entry(&mut f, &mut out, declared).map_err(|e| {
+            if e.kind() == io::ErrorKind::InvalidData {
+                format!("解压备份里的「{name}」失败（{e}），备份文件可能损坏或被改过，没有恢复")
+            } else {
+                failed(e)
+            }
+        })?;
     }
     // 先改文件的，再从深到浅改文件夹的：往文件夹里放东西会改掉它的修改时间
     plan.sort_by_key(|(_, name, _, dir)| (*dir, std::cmp::Reverse(name.matches('/').count())));
@@ -1580,6 +1654,82 @@ mod tests {
         // 备份里没有 .state.json：去掉现在的
         assert_eq!(s.read_ui_state().unwrap(), None);
         assert_eq!(s.list_recycle().unwrap().len(), 1);
+    }
+
+    /// 把 zip 文件里 name 那一项登记的解压后大小（中央目录和本地文件头里的）改成 size：模拟登记得很小、解出来很大的 zip 炸弹
+    fn fake_declared_size(path: &Path, name: &str, size: u32) {
+        let mut bytes = fs::read(path).unwrap();
+        let mut patched = 0;
+        for (sig, name_len_at, name_at, size_at) in [(&b"PK\x01\x02"[..], 28, 46, 24), (&b"PK\x03\x04"[..], 26, 30, 22)] {
+            let mut at = 0;
+            while let Some(i) = bytes[at..].windows(4).position(|w| w == sig).map(|i| i + at) {
+                let len = u16::from_le_bytes([bytes[i + name_len_at], bytes[i + name_len_at + 1]]) as usize;
+                if bytes.get(i + name_at..i + name_at + len) == Some(name.as_bytes()) {
+                    bytes[i + size_at..i + size_at + 4].copy_from_slice(&size.to_le_bytes());
+                    patched += 1;
+                }
+                at = i + 4;
+            }
+        }
+        assert_eq!(patched, 2, "中央目录和本地文件头里各改一处");
+        fs::write(path, bytes).unwrap();
+    }
+
+    /// docs/requirements.md「恢复数据 → 安全」：解压出来的不能比 zip 里登记的大小多（zip 炸弹），多了就停下、删掉解压出来的，
+    /// 整个不恢复；照登记的大小正好的照常恢复
+    #[test]
+    fn restore_stops_when_an_entry_is_bigger_than_declared() {
+        let (tmp, s) = setup("bomb");
+        let backups = default_dir(s.root());
+        let before = fs::read_to_string(s.root().join(UI_STATE_FILE)).unwrap();
+        let big = vec![b'a'; 1024 * 1024];
+        let zip = tmp.0.join("bomb.zip");
+        let files: [(&str, &[u8]); 3] = [(MANIFEST_FILE, DATA_MANIFEST), ("工作/需求/小.md", b"small"), ("工作/需求/大.md", &big)];
+        zip_with(&zip, &files);
+        fake_declared_size(&zip, "工作/需求/大.md", 10);
+        let err = restore_file(&s, &zip, &backups, time(12)).unwrap_err();
+        assert!(err.contains("工作/需求/大.md") && err.contains("登记的大小") && err.contains("没有恢复"), "{err}");
+        // 没有动现在的数据，也没有先备份；解压出来的临时文件夹删掉了
+        assert_eq!(fs::read_to_string(s.root().join(UI_STATE_FILE)).unwrap(), before);
+        assert!(s.root().join("空的").is_dir());
+        assert!(!backups.exists());
+        let left: Vec<_> = fs::read_dir(s.root()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(STAGING_PREFIX)).collect();
+        assert!(left.is_empty(), "{left:?}");
+        // 解压时最多写到登记的大小就停下
+        let mut out = Vec::new();
+        let mut zip = ZipArchive::new(File::open(&zip).unwrap()).unwrap();
+        let mut f = zip.by_name("工作/需求/大.md").unwrap();
+        assert!(copy_entry(&mut f, &mut out, 10).is_err());
+        assert_eq!(out.len(), 10);
+        drop(f);
+        // 登记的大小正好、内容对得上的照常解压
+        let mut out = Vec::new();
+        copy_entry(&mut zip.by_name("工作/需求/小.md").unwrap(), &mut out, 5).unwrap();
+        assert_eq!(out, b"small");
+        let ok = tmp.0.join("ok.zip");
+        zip_with(&ok, &files);
+        let r = restore_file(&s, &ok, &backups, time(13)).unwrap();
+        assert_eq!(r.workspaces, 1);
+        assert_eq!(fs::read(s.root().join("工作/需求/大.md")).unwrap().len(), big.len());
+    }
+
+    /// 按 zip 里登记的大小，数据目录所在的盘放不下时不恢复；不知道剩多少（不是 Windows）时不查
+    #[test]
+    fn restore_needs_room_for_what_is_declared() {
+        assert!(check_room(100, Some(100)).is_ok());
+        assert!(check_room(100, None).is_ok());
+        let err = check_room(3 * 1024 * 1024 * 1024, Some(512 * 1024 * 1024)).unwrap_err();
+        assert!(err.contains("3.0 GB") && err.contains("512.0 MB") && err.contains("没有恢复"), "{err}");
+    }
+
+    /// Windows 上查得到盘上还剩多少（本地盘，以 \ 结尾和不以 \ 结尾的都行）
+    #[cfg(windows)]
+    #[test]
+    fn free_space_is_known_on_windows() {
+        let dir = std::env::temp_dir();
+        assert!(free_space(&dir).is_some_and(|n| n > 0), "{}", dir.display());
+        let trimmed = PathBuf::from(dir.to_string_lossy().trim_end_matches('\\'));
+        assert!(free_space(&trimmed).is_some_and(|n| n > 0), "{}", trimmed.display());
     }
 
     #[test]

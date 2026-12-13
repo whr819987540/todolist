@@ -50,10 +50,11 @@ ammonia = "4"
 base64 = "0.22"
 
 # 给窗口补设大图标（见 lib.rs set_window_icons）；启动时清理导出 PDF 的临时文件，看写它的进程还在不在（lib.rs process_running）；
-# 读当前虚拟桌面时要这个进程的会话号（lib.rs current_desktop_ids）
+# 读当前虚拟桌面时要这个进程的会话号（lib.rs current_desktop_ids）；恢复待办数据前看数据目录所在的盘还剩多少（data_backup.rs free_space）
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
+  "Win32_Storage_FileSystem",
   "Win32_System_LibraryLoader",
   "Win32_System_RemoteDesktop",
   "Win32_System_Threading",
