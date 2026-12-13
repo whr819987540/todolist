@@ -380,9 +380,11 @@ function buildPreview(view: EditorView, sel: readonly SelectionRange[] | null): 
 
           case "Link": {
             if (touches(node.from, node.to)) return;
-            // 只留下 [ ] 里的文字：藏起 "[" 和 "](地址)" / "][引用]"
+            // 只留下 [ ] 里的文字：藏起 "[" 和 "](地址)" / "][引用]"。
+            // 文字是空的（[](地址)、[][引用]、Ctrl+K 插入的 []()）显示原文：藏起标记就什么都看不见了，
+            // 而且空的范围加不了样式（CodeMirror 抛异常，整个实时渲染停掉）
             const [open, close] = node.getChildren("LinkMark");
-            if (!open || !close) return;
+            if (!open || !close || close.from <= open.to) return;
             hide(open.from, open.to);
             hide(close.from, node.to);
             const url = linkTarget(state, node);
