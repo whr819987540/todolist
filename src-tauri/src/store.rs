@@ -3335,8 +3335,8 @@ fn rename_dir(dir: &Path, parent: &Path, old: &str, new: &str, what: &str) -> Re
         return Ok(());
     }
     let target = parent.join(new);
-    // Windows 不区分大小写：只改大小写时目标“已存在”的就是自己
-    if target.exists() && !old.eq_ignore_ascii_case(new) {
+    // Windows 不区分大小写：只改大小写时目标“已存在”的就是自己（é/É、全角的ａ/Ａ、希腊字母、西里尔字母也是）
+    if target.exists() && !same_name_ignoring_case(old, new) {
         return Err(format!("已存在同名{what}「{new}」"));
     }
     fs::rename(dir, &target)
@@ -3344,6 +3344,20 @@ fn rename_dir(dir: &Path, parent: &Path, old: &str, new: &str, what: &str) -> Re
     note_own(dir);
     note_own(&target);
     Ok(())
+}
+
+/// 两个文件名在 Windows 上是不是同一个（只差大小写）：NTFS 比较文件名时逐个 UTF-16 字符查大写表，
+/// 不只是 ASCII 字母，é/É、全角的ａ/Ａ、希腊字母、西里尔字母也都算同一个。这里逐个字符按 Unicode 的大写比，
+/// 只认一个字对一个字的（同大写表：ß 的大写是两个字的 SS，不算；基本多文种平面以外的字大写表里没有，也不算）
+fn same_name_ignoring_case(a: &str, b: &str) -> bool {
+    fn upper(c: char) -> char {
+        let mut u = c.to_uppercase();
+        match (u.next(), u.next()) {
+            (Some(x), None) if u32::from(c) <= 0xFFFF && u32::from(x) <= 0xFFFF => x,
+            _ => c,
+        }
+    }
+    a.chars().count() == b.chars().count() && a.chars().zip(b.chars()).all(|(x, y)| upper(x) == upper(y))
 }
 
 /// 先写临时文件、落盘（sync_all）后再改名替换：任何时候断电、蓝屏，path 要么是原来的、要么是新的，
@@ -6992,5 +7006,36 @@ mod tests {
         let r = s.purge_expired(RECYCLE_KEEP_DAYS).unwrap();
         assert_eq!((r.moved, r.errors.len()), (1, 0), "{r:?}");
         assert!(s.list_recycle().unwrap().is_empty());
+    }
+
+    #[test]
+    fn renaming_only_the_case_works_for_any_letters() {
+        for (a, b) in [("été", "Été"), ("ａｂｃ", "ＡＢＣ"), ("αβγ", "ΑΒΓ"), ("привет", "ПРИВЕТ"), ("Notes", "NOTES")] {
+            assert!(same_name_ignoring_case(a, b), "{a} {b}");
+        }
+        for (a, b) in [("Straße", "STRASSE"), ("a", "b"), ("ab", "a"), ("é", "e")] {
+            assert!(!same_name_ignoring_case(a, b), "{a} {b}");
+        }
+        // Windows 上（NTFS 不分大小写）只改大小写时目标「已存在」的就是自己，照样能改
+        let (_tmp, s) = store("rename-case");
+        s.create_workspace("été").unwrap();
+        s.create_project("été", "ａｂｃ").unwrap();
+        s.create_sub_project("été", "ａｂｃ", "привет").unwrap();
+        assert_eq!(s.rename_workspace("été", "Été").unwrap(), "Été");
+        assert_eq!(s.rename_project("Été", "ａｂｃ", "ＡＢＣ").unwrap(), "ＡＢＣ");
+        assert_eq!(s.rename_project("Été", "ＡＢＣ/привет", "ПРИВЕТ").unwrap(), "ＡＢＣ/ПРИВЕТ");
+        let names = |dir: &Path| -> Vec<String> {
+            fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| !n.starts_with('.'))
+                .collect()
+        };
+        assert_eq!(names(s.root()), ["Été"]);
+        assert_eq!(names(&s.root().join("Été")), ["ＡＢＣ"]);
+        assert_eq!(names(&s.root().join("Été").join("ＡＢＣ")), ["ПРИВЕТ"]);
+        // 真有同名的仍然不行
+        s.create_project("Été", "其他").unwrap();
+        assert!(s.rename_project("Été", "其他", "ＡＢＣ").unwrap_err().contains("已存在同名"));
     }
 }
