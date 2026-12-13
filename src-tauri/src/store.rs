@@ -3409,12 +3409,25 @@ fn overwrite_in_place(path: &Path, data: &[u8]) -> io::Result<()> {
 
 /// 项目目录 dir 里待办 id 的附件目录
 fn assets_dir(dir: &Path, id: &str) -> PathBuf {
-    dir.join(ASSETS_DIR).join(id)
+    dir.join(ASSETS_DIR).join(&*assets_name(id))
+}
+
+/// 待办 id 的附件目录叫什么：一般就是 id。id 是外部放进来的 .md 的文件名，可能以空格或「.」结尾（「会议 .md」），
+/// Windows 会去掉路径最后一段末尾的空格和点、中间各段的却留着：建「.assets\会议 」建出来的是「.assets\会议」，
+/// 往「.assets\会议 \图片.png」里存时又找不到这个文件夹。这样的 id 去掉末尾的空格和点、再加上「_」（「会议_」），
+/// 不和去掉后正好是那个名字的待办（「会议.md」）共用一个附件目录
+fn assets_name(id: &str) -> Cow<'_, str> {
+    let trimmed = id.trim_end_matches([' ', '.']);
+    if trimmed.len() == id.len() {
+        Cow::Borrowed(id)
+    } else {
+        Cow::Owned(format!("{trimmed}_"))
+    }
 }
 
 /// 附件目录里的图片写进正文的地址：相对于 .md 文件，用 /（Typora、VS Code 都认）
 fn asset_link(id: &str, name: &str) -> String {
-    format!("{ASSETS_DIR}/{id}/{name}")
+    format!("{ASSETS_DIR}/{}/{name}", assets_name(id))
 }
 
 fn is_image_ext(ext: &str) -> bool {
@@ -3546,6 +3559,9 @@ const LINK_SAFE: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(
 /// 地址的开头：前面是 `(`、`<`（`![](…)`、`![](<…>)`）、引号（HTML 的 `src="…"`）、空白（`[引用]: 地址`）或正文开头。
 /// id 里有空格、中文时别的程序可能写成 %20 之类的转义，也认；写成 \ 分隔的也认
 pub(crate) fn rewrite_asset_links(text: &str, old: &str, new: &str) -> Option<String> {
+    // 地址里的是附件目录的名字（assets_name），不一定就是 id
+    let (old, new) = (assets_name(old), assets_name(new));
+    let (old, new) = (old.as_ref(), new.as_ref());
     if old == new {
         return None;
     }
@@ -7037,5 +7053,55 @@ mod tests {
         // 真有同名的仍然不行
         s.create_project("Été", "其他").unwrap();
         assert!(s.rename_project("Été", "其他", "ＡＢＣ").unwrap_err().contains("已存在同名"));
+    }
+
+    #[test]
+    fn todos_whose_id_ends_with_a_space_or_dot_get_usable_assets_folders() {
+        assert_eq!(assets_name("20261010-101010"), "20261010-101010");
+        assert_eq!(assets_name("会议 "), "会议_");
+        assert_eq!(assets_name("v1."), "v1_");
+        assert_eq!(assets_name("a . "), "a_");
+        let tmp = TempRoot::new("img-trailing-src");
+        let (_root, s) = store("img-trailing");
+        s.create_workspace("w").unwrap();
+        s.create_project("w", "p").unwrap();
+        s.create_project("w", "q").unwrap();
+        let (p_dir, q_dir) = (s.project_path("w", "p").unwrap(), s.project_path("w", "q").unwrap());
+        // 外部放进来的「会议 .md」「v1..md」：Windows 建不出末尾是空格、点的文件夹（会被去掉），附件目录用「会议_」「v1_」
+        for (id, folder) in [("会议 ", "会议_"), ("v1.", "v1_")] {
+            fs::write(p_dir.join(format!("{id}.md")), "外部放进来的").unwrap();
+            let a = s.save_image("w", "p", id, "png", PNG).unwrap();
+            assert_eq!(a.link, format!(".assets/{folder}/{}", a.name));
+            assert_eq!(fs::read(p_dir.join(ASSETS_DIR).join(folder).join(&a.name)).unwrap(), PNG);
+            assert!(s.image_file("w", "p", &a.link).is_ok());
+            let b = s.import_image("w", "p", id, &outside(&tmp, "拖进来的.png", PNG)).unwrap();
+            assert_eq!(b.link, format!(".assets/{folder}/拖进来的.png"));
+            assert!(p_dir.join(&b.link).is_file());
+        }
+        let a_name = fs::read_dir(p_dir.join(ASSETS_DIR).join("会议_")).unwrap().count();
+        assert_eq!(a_name, 2);
+        let link = s.import_image("w", "p", "会议 ", &outside(&tmp, "拖进来的.png", PNG)).unwrap().link;
+        s.save_todo_content("w", "p", "会议 ", &format!("![]({link})"), None, false).unwrap();
+
+        // 移动：附件目录跟着走
+        s.move_todo("w", "p", "会议 ", "w", "q").unwrap();
+        assert!(q_dir.join(&link).is_file() && !p_dir.join(ASSETS_DIR).join("会议_").exists());
+        // 移回来时原来的地方被占了、换了 id：附件目录改成新 id 的，正文里的地址跟着改
+        fs::write(p_dir.join("会议 .md"), "占着").unwrap();
+        let back = s.move_todo("w", "q", "会议 ", "w", "p").unwrap();
+        assert_ne!(back.id, "会议 ");
+        let new_link = asset_link(&back.id, "拖进来的.png");
+        assert!(p_dir.join(&new_link).is_file());
+        assert_eq!(s.read_todo("w", "p", &back.id).unwrap().content, format!("![]({new_link})"));
+        // 删除、恢复时一起进出回收站
+        let rid = s.delete_todo("w", "p", "v1.").unwrap();
+        assert!(s.root().join(RECYCLE_DIR).join(&rid).join(ASSETS_DIR).join("v1_").is_dir());
+        assert!(!p_dir.join(ASSETS_DIR).join("v1_").exists());
+        assert!(s.restore(&[rid]).errors.is_empty());
+        assert_eq!(fs::read_dir(p_dir.join(ASSETS_DIR).join("v1_")).unwrap().count(), 2);
+        // 新建、移动时附件目录名已经有人用了（「会议 」的就是「会议_」）的 id 不用
+        let meta = read_meta(&p_dir).unwrap();
+        fs::create_dir_all(p_dir.join(ASSETS_DIR).join("x_")).unwrap();
+        assert!(id_taken(&p_dir, &meta, "x "));
     }
 }

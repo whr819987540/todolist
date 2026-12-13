@@ -309,6 +309,24 @@ export default async function (t) {
   await paste([shot]);
   check("只读的正文（编码认不出）不能插入，提示原因", (await toastHas("只读")) && !t.exists("工作/日常/.assets/乱码"), await m.toast());
 
+  // ----- 文件名以空格结尾的待办（外部放进来的「会议 .md」）：Windows 会去掉文件夹名末尾的空格，附件目录叫「会议_」 -----
+  t.write("工作/日常/会议 .md", "# 会议\n");
+  await m.press("F5");
+  await m.ev(`return await openTodo("工作", "日常", "会议 ")`);
+  await m.ev(`const v = view(); v.focus(); v.dispatch({ selection: { anchor: v.state.doc.length } }); return 1`);
+  await m.clearToasts();
+  await paste([shot]);
+  const spaced = await t.until(async () => (await doc())?.match(/\]\((\.assets\/[^)]+)\)/)?.[1]);
+  const spacedFiles = assets("工作/日常/.assets/会议_");
+  check(
+    "文件名以空格结尾的待办也能粘贴图片：存在 .assets\\会议_\\ 里，正文里的地址指向它",
+    spacedFiles.length === 1 && spaced === `.assets/会议_/${spacedFiles[0]}`,
+    { spaced, spacedFiles, toast: await m.toast() },
+  );
+  await blur();
+  check("这张图片照样显示", !!(await t.until(async () => (await images()).some((i) => i.ok))), await images());
+  await m.press("Ctrl+S");
+
   // ----- 外部修改冲突时另存为新待办：复制图片，链接改成新的，撤销记录接着用 -----
   await m.ev(`return await openTodo("工作", "日常", "D")`);
   const mine = await m.ev(`const v = view(); v.focus(); v.dispatch({ changes: { from: v.state.doc.length, insert: "\\n没保存的修改" } });
