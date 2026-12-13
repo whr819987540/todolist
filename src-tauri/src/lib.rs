@@ -1500,7 +1500,8 @@ fn get_auto_backup_status(app: AppHandle, jobs: State<'_, BackupJobs>) -> AutoBa
         dir: dir.to_string_lossy().into_owned(),
         running: jobs.running(),
         count: list.len(),
-        latest: list.into_iter().next(),
+        // 同自动备份判断满没满 24 小时时的：时间在将来的不算
+        latest: data_backup::latest(&list, Local::now()).cloned(),
         last_run: jobs.last(),
     }
 }

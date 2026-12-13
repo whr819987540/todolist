@@ -165,17 +165,30 @@ pub fn local_backups(dir: &Path) -> Vec<LocalBackup> {
     list
 }
 
-/// 只留最近 keep 份，多的删掉最旧的
-fn prune(dir: &Path, keep: usize) {
-    for old in local_backups(dir).into_iter().skip(keep) {
+/// 备份时间（从文件名看）在将来的：系统时间曾被调快过时做的。不算「上次自动备份」（不然要等到那个时间过了 24 小时才再备份），
+/// 也就不算在「最近 N 份」里、不删（不然新做的那份比它「旧」，刚备份完就被删掉，每次检查都备份一份、删一份）；
+/// 等到那个时间过了，就和别的一样了。差 1 分钟以内的不算（刚备份的那份时间就是现在）
+fn in_future(time: i64, now_ms: i64) -> bool {
+    time > now_ms + 60_000
+}
+
+/// 备份目录里最新的一份自动备份（list 是 local_backups 排好的，新的在前；时间在将来的不算，见 in_future）
+pub fn latest(list: &[LocalBackup], now: DateTime<Local>) -> Option<&LocalBackup> {
+    list.iter().find(|b| !in_future(b.time, now.timestamp_millis()))
+}
+
+/// 只留最近 keep 份，多的删掉最旧的（时间在将来的不算、不删，见 in_future）
+fn prune(dir: &Path, keep: usize, now: DateTime<Local>) {
+    for old in local_backups(dir).into_iter().filter(|b| !in_future(b.time, now.timestamp_millis())).skip(keep) {
         let _ = fs::remove_file(old.path);
     }
 }
 
-/// WebDAV 上要删掉的旧的数据备份：只留最近 keep 份（list 是 backup::backups 排好的，新的在前；设置备份不算）
-pub fn remote_to_prune(list: &[RemoteBackup], keep: usize) -> Vec<String> {
+/// WebDAV 上要删掉的旧的数据备份：只留最近 keep 份（list 是 backup::backups 排好的，新的在前；设置备份不算；
+/// 时间在将来的同本地的，不算、不删）
+pub fn remote_to_prune(list: &[RemoteBackup], keep: usize, now: DateTime<Local>) -> Vec<String> {
     list.iter()
-        .filter(|b| b.kind == BackupKind::Data)
+        .filter(|b| b.kind == BackupKind::Data && !in_future(b.time, now.timestamp_millis()))
         .skip(keep)
         .map(|b| b.name.clone())
         .collect()
@@ -726,7 +739,7 @@ impl AutoScan {
 }
 
 /// 检查一次：距备份目录里最新的一份满 24 小时、数据有变化时备份到 dir（备份前调 started），然后只留最近 keep 份。
-/// 最新的一份时间在将来的（系统时间被往回调过）不算。
+/// 时间在将来的（系统时间被往回调过）不算最新的一份，也不算在 keep 份里、不删（见 in_future）。
 /// 数据有没有变化要扫一遍数据目录算指纹；上次扫过、数据和最新的一份一样之后，数据目录没再变（软件自己写的、监听到外部改的
 /// 都会记一次，store::change_count）、最新的一份还是那个文件、离上次扫不到 RESCAN_WATCHED_MS（watching 为 false，没在监听
 /// 数据目录时是 RESCAN_UNWATCHED_MS）的，沿用上次的结果，不再扫
@@ -742,7 +755,7 @@ pub fn run_auto(
     check_backup_dir(dir, store.root())?;
     let now_ms = now.timestamp_millis();
     let list = local_backups(dir);
-    let latest = list.iter().find(|b| b.time <= now_ms + 60_000);
+    let latest = latest(&list, now);
     if latest.is_some_and(|b| now_ms - b.time < AUTO_INTERVAL_MS) {
         return Ok(AutoLocal::NotYet);
     }
@@ -767,7 +780,7 @@ pub fn run_auto(
     fs::create_dir_all(dir).map_err(|e| format!("无法创建备份目录 {}：{e}", dir.display()))?;
     let dest = unique_path(dir, &format!("{DATA_PREFIX}{}", backup::stamp(now)));
     let packed = pack(store, &dest, now)?;
-    prune(dir, keep);
+    prune(dir, keep, now);
     Ok(AutoLocal::Done(packed))
 }
 
@@ -777,7 +790,7 @@ pub async fn upload(dav: &WebDav, path: &Path, name: &str, keep: Option<usize>) 
     dav.upload(name, data).await?;
     if let Some(keep) = keep {
         let list = backup::backups(dav.list().await?);
-        for old in remote_to_prune(&list, keep) {
+        for old in remote_to_prune(&list, keep, Local::now()) {
             dav.delete(&old).await?;
         }
     }
@@ -1762,7 +1775,7 @@ mod tests {
             fs::write(dir.join(format!("{base}-{n}.zip")), "x").unwrap();
         }
         assert_eq!(names(&dir)[..3], [format!("{base}-10.zip"), format!("{base}-9.zip"), format!("{base}-3.zip")]);
-        prune(&dir, 4);
+        prune(&dir, 4, later);
         assert_eq!(
             names(&dir),
             [format!("{base}-10.zip"), format!("{base}-9.zip"), format!("{base}-3.zip"), format!("{base}-2.zip")]
@@ -1780,7 +1793,7 @@ mod tests {
             file("TodoList-data-20261009-083012-10.zip"),
             file("TodoList-settings-20261009-083012.zip"),
         ]);
-        assert_eq!(remote_to_prune(&list, 1), ["TodoList-data-20261009-083012-2.zip", "TodoList-data-20261009-083012.zip"]);
+        assert_eq!(remote_to_prune(&list, 1, time(9)), ["TodoList-data-20261009-083012-2.zip", "TodoList-data-20261009-083012.zip"]);
     }
 
     #[test]
@@ -1825,7 +1838,42 @@ mod tests {
             b("TodoList-data-2.zip", BackupKind::Data),
             b("TodoList-data-1.zip", BackupKind::Data),
         ];
-        assert_eq!(remote_to_prune(&list, 2), ["TodoList-data-1.zip"]);
-        assert!(remote_to_prune(&list, 3).is_empty());
+        assert_eq!(remote_to_prune(&list, 2, time(8)), ["TodoList-data-1.zip"]);
+        assert!(remote_to_prune(&list, 3, time(8)).is_empty());
+    }
+
+    /// docs/requirements.md「自动备份」：备份目录里有时间在将来的备份（系统时间曾被调快过）时，它不算上次自动备份，
+    /// 也不算在「最近 N 份」里、不删：新做的那份不会刚备份完就被删掉、每次检查都再备份一份
+    #[test]
+    fn backups_dated_in_the_future_are_neither_latest_nor_pruned() {
+        let (tmp, s) = setup("future");
+        let dir = tmp.0.join("备份");
+        fs::create_dir_all(&dir).unwrap();
+        let future = file_name(time(8) + chrono::Duration::days(2));
+        fs::write(dir.join(&future), "系统时间调快时备份的").unwrap();
+        let names = || local_backups(&dir).into_iter().map(|b| b.name).collect::<Vec<_>>();
+        // 只留 1 份：新做的那份留着，将来的那份也不删
+        let AutoLocal::Done(first) = auto(&s, &dir, 1, time(8), || ()).unwrap() else { panic!("应该备份") };
+        assert_eq!(names(), [future.clone(), first.name.clone()]);
+        assert_eq!(latest(&local_backups(&dir), time(8)).map(|b| b.name.clone()), Some(first.name.clone()));
+        // 10 分钟后再检查：上次自动备份就是刚才那份，不到 24 小时，不再备份
+        s.create_workspace("改了").unwrap();
+        let later = time(8) + chrono::Duration::minutes(10);
+        assert!(matches!(auto(&s, &dir, 1, later, || ()).unwrap(), AutoLocal::NotYet));
+        assert_eq!(names(), [future.clone(), first.name.clone()]);
+        // 满 24 小时、数据变了：备份，多出来的过去的那份照删，将来的不删
+        let next_day = time(8) + chrono::Duration::days(1);
+        let AutoLocal::Done(second) = auto(&s, &dir, 1, next_day, || ()).unwrap() else { panic!("应该备份") };
+        assert_eq!(names(), [future.clone(), second.name.clone()]);
+        // 到了那个时间以后就和别的一样：算最新的一份，多出来的照删
+        let after = time(8) + chrono::Duration::days(2) + chrono::Duration::minutes(1);
+        assert_eq!(latest(&local_backups(&dir), after).map(|b| b.name.clone()), Some(future.clone()));
+        prune(&dir, 1, after);
+        assert_eq!(names(), [future.clone()]);
+
+        // WebDAV 上的同样：将来的不算、不删
+        let b = |name: String| RemoteBackup { time: backup::parse_data_file_name(&name).unwrap().0, name, size: None, seq: 1, kind: BackupKind::Data };
+        let list = [b(future.clone()), b(second.name.clone()), b(first.name.clone())];
+        assert_eq!(remote_to_prune(&list, 1, next_day), [first.name.clone()]);
     }
 }
