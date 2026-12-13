@@ -372,19 +372,21 @@ export default async function (t) {
     await m.type(text);
   };
   await m.openSettings("备份与恢复");
-  const keepBefore = keepNow();
+  // 设置文件里还是测试数据写的那份（没存过设置时不一定有 autoBackupKeep）：打字时整个文件不变
+  const shownBefore = await m.ev(`return document.querySelector(".auto-backup-keep input").value`);
+  const fileBefore = t.read(".settings.json");
   await typeKeep("2");
   await t.sleep(1500);
-  const keepTyping = keepNow();
+  const unchangedTyping = t.read(".settings.json") === fileBefore;
   await m.type("0");
   await t.sleep(500);
-  const keepTyped = keepNow();
+  const unchangedTyped = t.read(".settings.json") === fileBefore;
   await m.press("Enter");
   await t.until(() => keepNow() === 20);
   check(
     "「保留最近几份」把 10 改成 20：打字时不存（先打出的 2 不存），按回车才存",
-    keepBefore === 10 && keepTyping === 10 && keepTyped === 10 && keepNow() === 20,
-    { keepBefore, keepTyping, keepTyped, now: keepNow() },
+    shownBefore === "10" && unchangedTyping && unchangedTyped && keepNow() === 20,
+    { shownBefore, unchangedTyping, unchangedTyped, now: keepNow() },
   );
   await typeKeep("3");
   await t.sleep(500);
