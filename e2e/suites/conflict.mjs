@@ -34,6 +34,21 @@ export default async function (t) {
     "有没保存的修改时窗口获得焦点、正文在外部被改过：立即弹出冲突对话框，正在编辑的内容不动",
     (await t.until(conflictShown)) && (await doc()) === mineD,
   );
+  // 选的没做成（文件被别的程序独占着：写不进去，也读不出来）：提示原因，对话框留着、正在编辑的内容不动，可以再选
+  const lockD = await t.win.lockFile(t.file("工作/日常/D.md"), 6);
+  await m.clearToasts();
+  await resolve("用我的内容覆盖");
+  const overwriteFailed = (await toastHas("保存失败")) && (await t.until(conflictShown));
+  await m.clearToasts();
+  await resolve("放弃我的修改");
+  const reloadFailed = (await toastHas("重新加载失败")) && (await t.until(conflictShown)) && (await doc()) === mineD;
+  const failToast = await m.toast();
+  await lockD.released;
+  check(
+    "文件被别的程序占着、冲突对话框里选的没做成：提示原因，对话框留着、正在编辑的内容不动",
+    overwriteFailed && reloadFailed && t.read("工作/日常/D.md") === "# 待办 D\n\n外部改的\n",
+    { overwriteFailed, reloadFailed, failToast },
+  );
   await resolve("放弃我的修改");
   check("「放弃我的修改，重新加载」：换成外部的内容", await t.until(async () => (await doc()) === "# 待办 D\n\n外部改的\n"));
 

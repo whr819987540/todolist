@@ -335,6 +335,8 @@ export class TodoSession {
         this.saveError = errMsg(e);
         this.set({ status: "error" });
         if (!this.leaving) this.lead?.error(`保存失败：${this.saveError}`);
+        // 冲突时选了「用我的内容覆盖」却写不进去（文件被别的程序占着等）：冲突还在，对话框再弹出来，可以再选
+        if (force && this.conflicted) this.set({ conflict: true });
       }
     });
     return job.then(() => ok);
@@ -459,7 +461,8 @@ export class TodoSession {
 
   /**
    * 冲突时选了「放弃我的修改，重新加载」（keepMine 为 false）或「用我的内容覆盖」。也排在保存后面做：
-   * 做的时候离开这条待办（都关掉、退出），离开时看到的已经是选完的样子，不会再另存一份
+   * 做的时候离开这条待办（都关掉、退出），离开时看到的已经是选完的样子，不会再另存一份。
+   * 没做成（读不出来、写不进去）时提示原因，冲突还在，对话框再弹出来，可以再选（不然对话框没了，之后既不保存也不提示）
    */
   async resolveConflict(keepMine: boolean) {
     this.set({ conflict: false });
@@ -474,7 +477,8 @@ export class TodoSession {
         this.applyDiskContent(d);
         this.lead?.onSummary(d.summary);
       } catch (e) {
-        this.lead?.error(errMsg(e));
+        this.lead?.error(`重新加载失败：${errMsg(e)}`);
+        if (this.conflicted && !this.detached) this.set({ conflict: true });
       }
     });
   }

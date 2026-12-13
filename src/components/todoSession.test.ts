@@ -233,6 +233,53 @@ describe("保存时发现文件在外部被写过", () => {
   });
 });
 
+describe("冲突对话框里选的没做成", () => {
+  /** 打开着、正文改了没保存，外部又改了，弹出了冲突对话框 */
+  async function conflicted(m: Member) {
+    const s = await open(m);
+    s.setContent("我的\n");
+    writeOutside("外部的\n");
+    s.windowFocus(true);
+    await settle();
+    expect(s.getState().conflict).toBe(true);
+    return s;
+  }
+
+  it("「用我的内容覆盖」写不进去（文件被别的程序占着）：提示原因，对话框留着，再选一次能存上", async () => {
+    const m = member();
+    const s = await conflicted(m);
+    disk.locked = "write";
+    await s.resolveConflict(true);
+    expect(m.error).toHaveBeenCalledWith(expect.stringContaining("保存失败"));
+    expect(s.getState().conflict).toBe(true);
+    expect(disk.content).toBe("外部的\n");
+    expect(s.currentDoc()).toBe("我的\n");
+    disk.locked = false;
+    await s.resolveConflict(true);
+    expect(s.getState()).toMatchObject({ conflict: false, status: "saved" });
+    expect(disk.content).toBe("我的\n");
+    // 之后照常保存
+    s.setContent("我的\n又改的\n");
+    expect(await s.flush()).toBe(true);
+    expect(disk.content).toBe("我的\n又改的\n");
+  });
+
+  it("「放弃我的修改，重新加载」读不出来：提示原因，对话框留着、正在编辑的内容不动，再选一次能换成外部的", async () => {
+    const m = member();
+    const s = await conflicted(m);
+    disk.locked = "all";
+    await s.resolveConflict(false);
+    expect(m.error).toHaveBeenCalledWith(expect.stringContaining("重新加载失败"));
+    expect(s.getState().conflict).toBe(true);
+    expect(m.reset).not.toHaveBeenCalled();
+    expect(s.currentDoc()).toBe("我的\n");
+    disk.locked = false;
+    await s.resolveConflict(false);
+    expect(m.reset).toHaveBeenCalledWith("外部的\n");
+    expect(s.getState()).toMatchObject({ conflict: false, status: "saved" });
+  });
+});
+
 describe("冲突时选「另存为新待办」", () => {
   it("这里的正文存成同一项目里的「（我的版本）」，复制一份这条的图片；这一条换成外部的版本", async () => {
     const m = member();
