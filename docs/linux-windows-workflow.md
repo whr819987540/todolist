@@ -58,6 +58,7 @@ notify = "8"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 ammonia = "4"
 base64 = "0.22"
+unicase = "2"
 
 # 单元测试里的 tauri::async_runtime::block_on（webdav.rs、data_backup.rs）用假的 tauri（tauri-shim/）
 [dev-dependencies]

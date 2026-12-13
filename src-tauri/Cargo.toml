@@ -51,6 +51,8 @@ notify = "8"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 ammonia = "4"
 base64 = "0.22"
+# 脚注的名字同 pulldown-cmark 一样不分大小写地比（Unicode 的大小写折叠），pulldown-cmark 本来就依赖它
+unicase = "2"
 
 # 给窗口补设大图标（见 lib.rs set_window_icons）；启动时清理导出 PDF 的临时文件，看写它的进程还在不在（lib.rs process_running）；
 # 读当前虚拟桌面时要这个进程的会话号（lib.rs current_desktop_ids）；恢复待办数据前看数据目录所在的盘还剩多少（data_backup.rs free_space）

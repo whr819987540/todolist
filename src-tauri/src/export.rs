@@ -1437,10 +1437,18 @@ fn email_end(text: &str, from: usize) -> Option<usize> {
     }
 }
 
+/// 脚注的名字：同 GFM、pulldown-cmark（它只在有对得上的定义时才把 [^名字] 当成引用）按 CommonMark 的规则比，不分大小写
+/// （Unicode 的大小写折叠，ß 和 SS 一样），连着的空白算一个空格（pulldown-cmark 给的名字里已经合成了一个）
+type FootnoteKey = unicase::UniCase<String>;
+
+fn footnote_key(label: &str) -> FootnoteKey {
+    unicase::UniCase::new(label.to_string())
+}
+
 /// 脚注：引用处换成编号（按第一次引用的先后），定义挪到末尾，可以点过去、点回来；没被引用的定义不显示（同 GitHub）
 fn with_footnotes(events: Vec<Event<'_>>, key: &str) -> String {
     let mut main = Vec::with_capacity(events.len());
-    let mut defs: HashMap<String, Vec<Event>> = HashMap::new();
+    let mut defs: HashMap<FootnoteKey, Vec<Event>> = HashMap::new();
     let mut it = events.into_iter();
     while let Some(e) = it.next() {
         let Event::Start(Tag::FootnoteDefinition(label)) = e else {
@@ -1458,8 +1466,8 @@ fn with_footnotes(events: Vec<Event<'_>>, key: &str) -> String {
             }
             body.push(e);
         }
-        // 同名的定义以第一个为准
-        defs.entry(label.to_string()).or_insert(body);
+        // 同名（只差大小写的也算）的定义以第一个为准
+        defs.entry(footnote_key(&label)).or_insert(body);
     }
     let mut notes = Footnotes { key, defs: &defs, order: Vec::new() };
     let mut html = String::new();
@@ -1491,9 +1499,9 @@ fn with_footnotes(events: Vec<Event<'_>>, key: &str) -> String {
 
 struct Footnotes<'k, 'd, 'a> {
     key: &'k str,
-    defs: &'d HashMap<String, Vec<Event<'a>>>,
+    defs: &'d HashMap<FootnoteKey, Vec<Event<'a>>>,
     /// 按第一次引用的先后排的脚注，编号是位置 + 1
-    order: Vec<String>,
+    order: Vec<FootnoteKey>,
 }
 
 impl<'a> Footnotes<'_, '_, 'a> {
@@ -1506,14 +1514,15 @@ impl<'a> Footnotes<'_, '_, 'a> {
                 out.push(e);
                 continue;
             };
-            if !self.defs.contains_key(label.as_ref()) {
+            let name = footnote_key(&label);
+            if !self.defs.contains_key(&name) {
                 out.push(Event::Text(format!("[^{label}]").into()));
                 continue;
             }
-            let (n, first) = match self.order.iter().position(|l| l == label.as_ref()) {
+            let (n, first) = match self.order.iter().position(|l| *l == name) {
                 Some(i) => (i + 1, false),
                 None => {
-                    self.order.push(label.to_string());
+                    self.order.push(name);
                     (self.order.len(), true)
                 }
             };
@@ -2166,6 +2175,35 @@ mod tests {
         assert!(!html.contains("没人引用"), "{html}");
         // 没有定义的引用原样留着
         assert!(md("没有[^x]").contains("[^x]"));
+    }
+
+    /// 脚注的名字同 GFM（pulldown-cmark 也一样）按 CommonMark 的规则比：不分大小写（Unicode 的大小写折叠），连着的空白
+    /// 算一个空格。引用写 [^A]、定义写 [^a] 也对得上，不会显示成原样的 [^A]、丢掉脚注
+    #[test]
+    fn footnote_labels_ignore_case() {
+        let html = md("见[^A]，又见[^a]。\n\n[^a]: 甲的说明\n");
+        assert!(!html.contains("[^A]") && !html.contains("[^a]"), "{html}");
+        assert!(html.contains("甲的说明"), "{html}");
+        // 两处引用的是同一个脚注
+        assert_eq!(html.matches("href=\"#md-t-fn-1\"").count(), 2, "{html}");
+        assert!(!html.contains("fn-2"), "{html}");
+        for (text, note) in [
+            ("见[^Ä]\n\n[^ä]: 变音\n", "变音"),
+            ("见[^ΣΟΦΊΑ]\n\n[^σοφία]: 希腊字母\n", "希腊字母"),
+            ("见[^ＡＢ]\n\n[^ａｂ]: 全角\n", "全角"),
+            // 完整的大小写折叠：ß 和 SS、ẞ 一样
+            ("见[^STRASSE]\n\n[^straße]: 街\n", "街"),
+            ("见[^ẞ]\n\n[^ss]: 两个 s\n", "两个 s"),
+            // 连着的空白算一个空格
+            ("见[^Foo  Bar]\n\n[^foo bar]: 空白\n", "空白"),
+            ("见[^Foo\tBar]\n\n[^foo bar]: tab\n", "tab"),
+        ] {
+            let html = md(text);
+            assert!(html.contains(note) && html.contains("href=\"#md-t-fn-1\"") && !html.contains("[^"), "{text}：{html}");
+        }
+        // 只差大小写的两个定义：以第一个为准（同名的定义）
+        let html = md("见[^b]\n\n[^B]: 第一个\n[^b]: 第二个\n");
+        assert!(html.contains("第一个") && !html.contains("第二个"), "{html}");
     }
 
     #[test]
