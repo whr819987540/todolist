@@ -877,10 +877,19 @@ impl Store {
         if path_len(&path) > MAX_PATH_CHARS {
             return Err(too_long(path_len(&path), MAX_PATH_CHARS, &place_label(ws, Some(project))));
         }
-        let copied = from.filter(|f| self.copy_assets(f, &assets_dir(&dir, &id)));
+        let new_assets = assets_dir(&dir, &id);
+        let copied = from.filter(|f| self.copy_assets(f, &new_assets));
         let content = match copied.and_then(|f| rewrite_asset_links(content, &f.id, &id)) {
             Some(relinked) => Cow::Owned(relinked),
             None => Cow::Borrowed(content),
+        };
+        // 没建成时复制过来的图片也删掉
+        let discard_assets = || {
+            if copied.is_some() {
+                let _ = fs::remove_dir_all(&new_assets);
+                note_own(&new_assets);
+                remove_empty_assets(&dir);
+            }
         };
         let written = OpenOptions::new()
             .write(true)
@@ -896,11 +905,7 @@ impl Store {
                 })
             });
         if let Err(e) = written {
-            if copied.is_some() {
-                let _ = fs::remove_dir_all(assets_dir(&dir, &id));
-                note_own(&assets_dir(&dir, &id));
-                remove_empty_assets(&dir);
-            }
+            discard_assets();
             return Err(e);
         }
         note_own(&path);
@@ -919,7 +924,14 @@ impl Store {
             priority,
         };
         meta.todos.push(entry.clone());
-        write_meta(&dir, &meta)?;
+        // 元数据写不进去（.todos.json 只读、正被占着）：刚建的正文和图片删掉再报错，不留下一条没有标题的待办，
+        // 再试也不会建出重复的
+        if let Err(e) = write_meta(&dir, &meta) {
+            let _ = fs::remove_file(&path);
+            note_own(&path);
+            discard_assets();
+            return Err(e);
+        }
         Ok(summary_of(&entry, now, make_preview(&content)))
     }
 
@@ -1176,9 +1188,17 @@ impl Store {
         let mut file = RecycleFile::new(RecycleKind::Todo, ws, Some(project), &format!("{id}.md"), 0);
         file.todo = Some(meta.todos[idx].clone());
         file.preview = read_preview(&path);
-        let rid = self.recycle(&path, Some(&assets_dir(&dir, id)), file)?;
+        let assets = assets_dir(&dir, id);
+        let rid = self.recycle(&path, Some(&assets), file)?;
+        // 先放进回收站、再从元数据里去掉：中途退出时它完整地在回收站里（标题等在说明里），元数据里剩下的一条没有文件，
+        // 下次扫描时去掉。元数据写不进去时撤回，不留下「其实进了回收站、却说删除失败」的样子；撤不回来时它已经完整地在
+        // 回收站里了，就算删掉了（同上，剩下的那条下次扫描时去掉）
         meta.todos.remove(idx);
-        write_meta(&dir, &meta)?;
+        if let Err(e) = write_meta(&dir, &meta) {
+            if self.unrecycle(&rid, &path, &assets) {
+                return Err(format!("删除失败：{e}"));
+            }
+        }
         g.forget_todo(&dir, id);
         remove_empty_assets(&dir);
         Ok(rid)
@@ -1217,14 +1237,32 @@ impl Store {
         if src_assets.is_dir() {
             check_assets_grow(&src_assets, &src_assets, &dst_assets, &place)?;
         }
+        entry.id = new_id.clone();
+        // 在目标项目里还没排过位置，手动排序时排在最前面
+        entry.order = None;
+        // 先登记到目标、再移文件、最后从源里去掉：哪一步失败、中途退出，标题、完成状态、标签等都还在一份元数据里，
+        // 最多在目标或源里留一条没有文件的（下次扫描时去掉）。登记不上时什么都不动
+        dst_meta.todos.push(entry.clone());
+        write_meta(&dst_dir, &dst_meta).map_err(|e| format!("移动失败：{e}"))?;
+        // 移不动时去掉目标里的登记（去不掉的话那一条没有文件，下次扫描时去掉）
+        let unregister = |mut meta: MetaFile| {
+            meta.todos.pop();
+            let _ = write_meta(&dst_dir, &meta);
+        };
         // 图片先移过去：移不动（被别的程序占用）时这条待办整个不移
-        let moved_assets = move_assets(&src_assets, &dst_assets)
-            .map_err(|e| format!("移动失败，图片可能正被其他程序占用：{e}"))?;
+        let moved_assets = match move_assets(&src_assets, &dst_assets) {
+            Ok(moved) => moved,
+            Err(e) => {
+                unregister(dst_meta);
+                return Err(format!("移动失败，图片可能正被其他程序占用：{e}"));
+            }
+        };
         if let Err(e) = fs::rename(&src_path, &dst_path) {
             if moved_assets {
                 let _ = move_assets(&dst_assets, &src_assets);
                 remove_empty_assets(&dst_dir);
             }
+            unregister(dst_meta);
             return Err(format!("移动失败，文件可能正被其他程序占用：{e}"));
         }
         note_own(&src_path);
@@ -1233,14 +1271,10 @@ impl Store {
             relink_assets(&dst_path, id, &new_id);
         }
         remove_empty_assets(&src_dir);
-
-        entry.id = new_id;
-        // 在目标项目里还没排过位置，手动排序时排在最前面
-        entry.order = None;
-        dst_meta.todos.push(entry.clone());
-        // 先写目标再写源：中途失败时最多在目标里留一条重复元数据，下次扫描会自愈
-        write_meta(&dst_dir, &dst_meta)?;
-        write_meta(&src_dir, &src_meta)?;
+        // 已经移好了：源的元数据写不进去时不算失败，留在那里的一条没有文件，下次扫描时去掉
+        if let Err(e) = write_meta(&src_dir, &src_meta) {
+            eprintln!("移动待办后没能从 {} 的元数据里去掉它，下次扫描时去掉：{e}", src_dir.display());
+        }
         Ok(summary_of(
             &entry,
             mtime_ms(&dst_path).unwrap_or(0),
@@ -1569,6 +1603,28 @@ impl Store {
         Ok(id)
     }
 
+    /// 撤回刚放进回收站的一项 rid（recycle 之后元数据写不进去时）：删除的 path 和图片 assets 移回原处，删掉这一项。
+    /// 移不回去时返回 false，这一项完整地留在回收站里（还能从那里恢复）
+    fn unrecycle(&self, rid: &str, path: &Path, assets: &Path) -> bool {
+        let dir = self.recycle_root().join(rid);
+        let (Some(name), Some(assets_name)) = (path.file_name(), assets.file_name()) else { return false };
+        let recycled_assets = dir.join(ASSETS_DIR).join(assets_name);
+        // 先移图片：移不回去时什么都没动；正文移不回去时图片再放回这一项里
+        let moved_assets = match move_assets(&recycled_assets, assets) {
+            Ok(moved) => moved,
+            Err(_) => return false,
+        };
+        if fs::rename(dir.join(name), path).is_err() {
+            if moved_assets && move_assets(assets, &recycled_assets).is_err() {
+                eprintln!("撤回删除时图片 {} 没能放回回收站的 {rid} 里", assets.display());
+            }
+            return false;
+        }
+        note_own(path);
+        let _ = fs::remove_dir_all(&dir);
+        true
+    }
+
     /// 回收站里的东西，最近删除的在前
     pub fn list_recycle(&self) -> Result<Vec<RecycleEntry>> {
         let _g = self.guard();
@@ -1667,23 +1723,36 @@ impl Store {
                 if from_assets.is_dir() {
                     check_assets_grow(&from_assets, &assets_dir(&pdir, &stem), &to_assets, &place)?;
                 }
-                let moved_assets = move_assets(&from_assets, &to_assets).map_err(|e| format!("恢复失败：{e}"))?;
+                todo.id = new_id.clone();
+                // 原来排的位置在别的待办调整过顺序后不一定还对，当成新来的排在最前面
+                todo.order = None;
+                // 先登记、再把文件移回去：登记不上时什么都不动，这一项照样在回收站里，标题等不会丢；
+                // 移不动时去掉登记（去不掉的话那一条没有文件，下次扫描时去掉）
+                meta.todos.push(todo);
+                write_meta(&pdir, &meta)?;
+                let unregister = |mut meta: MetaFile| {
+                    meta.todos.pop();
+                    let _ = write_meta(&pdir, &meta);
+                };
+                let moved_assets = match move_assets(&from_assets, &to_assets) {
+                    Ok(moved) => moved,
+                    Err(e) => {
+                        unregister(meta);
+                        return Err(format!("恢复失败：{e}"));
+                    }
+                };
                 if let Err(e) = fs::rename(&payload, &path) {
                     if moved_assets {
                         let _ = move_assets(&to_assets, &from_assets);
                         remove_empty_assets(&pdir);
                     }
+                    unregister(meta);
                     return Err(format!("恢复失败：{e}"));
                 }
                 note_own(&path);
                 if new_id != stem {
                     relink_assets(&path, &stem, &new_id);
                 }
-                todo.id = new_id.clone();
-                // 原来排的位置在别的待办调整过顺序后不一定还对，当成新来的排在最前面
-                todo.order = None;
-                meta.todos.push(todo);
-                write_meta(&pdir, &meta)?;
                 g.forget_todo(&pdir, &new_id);
                 Restored {
                     kind: f.kind,
@@ -6689,5 +6758,139 @@ mod tests {
         s.load_workspace("w").unwrap();
         let ids: Vec<String> = read_meta(&dir).unwrap().todos.into_iter().map(|m| m.id).collect();
         assert_eq!(ids, ["外部的"]);
+    }
+
+    /// 一条有标题、完成状态、置顶、标签、优先级和图片的待办（在工作区 w 的项目 p 里，另有空的项目 q），返回它现在的样子
+    fn rich_todo(s: &Store) -> TodoSummary {
+        let id = with_todo(s, "正文");
+        s.set_todo_done("w", "p", &id, true).unwrap();
+        s.set_todo_pinned("w", "p", &id, true).unwrap();
+        s.set_todo_tags("w", "p", &id, &["工作".into()]).unwrap();
+        s.set_todo_priority("w", "p", &id, 3).unwrap();
+        s.save_image("w", "p", &id, "png", PNG).unwrap();
+        s.load_workspace("w").unwrap().projects.iter().find(|p| p.name == "p").unwrap().todos[0].clone()
+    }
+
+    /// 待办的元数据（不含修改时间：移动、恢复不算修改，但文件的修改时间可能变）
+    fn meta_of(t: &TodoSummary) -> (String, bool, Option<i64>, bool, Vec<String>, u8, i64) {
+        (t.title.clone(), t.done, t.done_at, t.pinned, t.tags.clone(), t.priority, t.created_at)
+    }
+
+    fn todos_in(s: &Store, project: &str) -> Vec<TodoSummary> {
+        s.load_workspace("w").unwrap().projects.into_iter().find(|p| p.name == project).unwrap().todos
+    }
+
+    #[test]
+    fn move_todo_keeps_its_metadata_when_a_meta_file_is_unwritable() {
+        let (_tmp, s) = store("move-unwritable");
+        let t = rich_todo(&s);
+        let (p_dir, q_dir) = (s.project_path("w", "p").unwrap(), s.project_path("w", "q").unwrap());
+
+        // 目标的元数据写不进去：不移，提示失败，原样不动
+        let block = block_meta(&q_dir);
+        let e = s.move_todo("w", "p", &t.id, "w", "q").unwrap_err();
+        assert!(e.contains("写入元数据失败"), "{e}");
+        assert!(p_dir.join(format!("{}.md", t.id)).is_file() && assets_dir(&p_dir, &t.id).is_dir());
+        assert!(!q_dir.join(format!("{}.md", t.id)).exists() && !q_dir.join(ASSETS_DIR).exists());
+        assert_eq!(meta_of(&todos_in(&s, "p")[0]), meta_of(&t));
+        assert!(todos_in(&s, "q").is_empty());
+        fs::remove_dir(&block).unwrap();
+
+        // 源的元数据写不进去：已经移好了，算成功；到了那里标题、完成状态等都在，源里也不再列出它
+        let block = block_meta(&p_dir);
+        let moved = s.move_todo("w", "p", &t.id, "w", "q").unwrap();
+        assert_eq!(meta_of(&moved), meta_of(&t));
+        assert!(q_dir.join(format!("{}.md", t.id)).is_file() && assets_dir(&q_dir, &t.id).is_dir());
+        assert!(todos_in(&s, "p").is_empty());
+        assert_eq!(meta_of(&todos_in(&s, "q")[0]), meta_of(&t));
+        // 源里留下的那条没有文件，能写了以后下次扫描时去掉
+        fs::remove_dir(&block).unwrap();
+        assert!(todos_in(&s, "p").is_empty());
+        assert!(read_meta(&p_dir).unwrap().todos.is_empty());
+
+        // 图片移不过去（那里的 .assets 是个文件）：不移，目标里的登记去掉
+        fs::write(p_dir.join(ASSETS_DIR), "占着").unwrap();
+        let e = s.move_todo("w", "q", &t.id, "w", "p").unwrap_err();
+        assert!(e.contains("移动失败"), "{e}");
+        assert!(read_meta(&p_dir).unwrap().todos.is_empty());
+        assert!(q_dir.join(format!("{}.md", t.id)).is_file() && assets_dir(&q_dir, &t.id).is_dir());
+        assert_eq!(meta_of(&todos_in(&s, "q")[0]), meta_of(&t));
+    }
+
+    #[test]
+    fn delete_todo_is_undone_when_its_meta_is_unwritable() {
+        let (_tmp, s) = store("delete-unwritable");
+        let t = rich_todo(&s);
+        let dir = s.project_path("w", "p").unwrap();
+        let block = block_meta(&dir);
+        let e = s.delete_todo("w", "p", &t.id).unwrap_err();
+        assert!(e.contains("删除失败") && e.contains("写入元数据失败"), "{e}");
+        // 正文、图片放回原处，回收站里什么都没留下，元数据都还在
+        assert!(dir.join(format!("{}.md", t.id)).is_file());
+        assert_eq!(fs::read_dir(assets_dir(&dir, &t.id)).unwrap().count(), 1);
+        assert!(s.list_recycle().unwrap().is_empty());
+        assert_eq!(fs::read_dir(s.root().join(RECYCLE_DIR)).unwrap().count(), 0);
+        assert_eq!(meta_of(&todos_in(&s, "p")[0]), meta_of(&t));
+        // 能写了以后照常删除、撤销
+        fs::remove_dir(&block).unwrap();
+        let rid = s.delete_todo("w", "p", &t.id).unwrap();
+        assert!(todos_in(&s, "p").is_empty());
+        assert!(s.restore(&[rid]).errors.is_empty());
+        assert_eq!(meta_of(&todos_in(&s, "p")[0]), meta_of(&t));
+    }
+
+    #[test]
+    fn restore_todo_keeps_it_in_the_recycle_bin_when_meta_is_unwritable() {
+        let (_tmp, s) = store("restore-unwritable");
+        let t = rich_todo(&s);
+        let dir = s.project_path("w", "p").unwrap();
+        let rid = s.delete_todo("w", "p", &t.id).unwrap();
+        let block = block_meta(&dir);
+        let r = s.restore(std::slice::from_ref(&rid));
+        assert!(r.restored.is_empty() && r.errors[0].contains("写入元数据失败"), "{:?}", r.errors);
+        // 还在回收站里（列得出来，标题等都在），没有移回去
+        let listed = s.list_recycle().unwrap();
+        assert_eq!((listed.len(), listed[0].title.as_str(), listed[0].done), (1, t.title.as_str(), true));
+        assert!(!dir.join(format!("{}.md", t.id)).exists() && !dir.join(ASSETS_DIR).exists());
+        fs::remove_dir(&block).unwrap();
+
+        // 图片移不回去（.assets 是个文件）：同样留在回收站里，登记去掉
+        fs::write(dir.join(ASSETS_DIR), "占着").unwrap();
+        let r = s.restore(std::slice::from_ref(&rid));
+        assert!(r.restored.is_empty() && r.errors[0].contains("恢复失败"), "{:?}", r.errors);
+        assert_eq!(s.list_recycle().unwrap().len(), 1);
+        assert!(read_meta(&dir).unwrap().todos.is_empty());
+        fs::remove_file(dir.join(ASSETS_DIR)).unwrap();
+
+        // 都好了以后照常恢复，元数据、图片都回来
+        assert!(s.restore(&[rid]).errors.is_empty());
+        assert_eq!(meta_of(&todos_in(&s, "p")[0]), meta_of(&t));
+        assert_eq!(fs::read_dir(assets_dir(&dir, &t.id)).unwrap().count(), 1);
+        assert!(s.list_recycle().unwrap().is_empty());
+    }
+
+    #[test]
+    fn create_todo_leaves_nothing_when_its_meta_is_unwritable() {
+        let (_tmp, s) = store("create-unwritable");
+        let t = rich_todo(&s);
+        let dir = s.project_path("w", "p").unwrap();
+        let files = || {
+            let mut names: Vec<String> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            names
+        };
+        let before = files();
+        let block = block_meta(&dir);
+        // 新建、快速记录、另存为新待办（复制图片）都报错，不留下没有标题的待办和复制的图片
+        assert!(s.create_todo("w", "p", "新的", "正文").unwrap_err().contains("写入元数据失败"));
+        assert!(s.quick_capture("w", "p", "记一下\n内容").is_err());
+        let from = TodoRef { workspace: "w".into(), project: "p".into(), id: t.id.clone() };
+        assert!(s.create_todo_from("w", "p", "另存", "![](x)", Some(&from)).is_err());
+        assert_eq!(files().into_iter().filter(|n| !n.starts_with(&format!(".{META_FILE}"))).collect::<Vec<_>>(), before);
+        assert_eq!(fs::read_dir(dir.join(ASSETS_DIR)).unwrap().count(), 1);
+        fs::remove_dir(&block).unwrap();
+        // 能写了以后再试：只建出一条
+        s.quick_capture("w", "p", "记一下\n内容").unwrap();
+        assert_eq!(todos_in(&s, "p").len(), 2);
     }
 }
