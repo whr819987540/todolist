@@ -57,6 +57,15 @@ export default async function (t) {
     await doc(),
   );
   await m.press("Ctrl+Y");
+  // 外部重写了一遍、内容没变，紧接着按 Ctrl+S（监听还没等到刷新时保存才发现修改时间变了）：同样不算冲突，照常存上
+  const mineD3 = await append("\n保存前外部又重写了一遍");
+  t.write("工作/日常/D.md", mineD2);
+  await m.press("Ctrl+S");
+  check(
+    "外部重写了一遍、内容没变，紧接着保存：不弹冲突对话框，照常存上",
+    (await t.until(() => t.read("工作/日常/D.md") === mineD3)) && !(await conflictShown()),
+    { file: t.read("工作/日常/D.md"), conflict: await conflictShown() },
+  );
 
   // 切到别的待办时才发现外部改过（窗口一直在前台）：自动另存为新待办
   await m.ev(`return await openTodo("工作", "需求", "A")`);

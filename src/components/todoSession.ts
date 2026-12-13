@@ -303,7 +303,21 @@ export class TodoSession {
       if (text === this.savedContent && !force) return;
       this.set({ status: "saving" });
       try {
-        const r = await api.saveTodoContent(this.workspace, this.project, this.id, text, this.mtime, force);
+        let r = await api.saveTodoContent(this.workspace, this.project, this.id, text, this.mtime, force);
+        // 修改时间对不上（外部写过这个文件，还没核对过：监听不可用，或者还没等到刷新）：同 checkDisk 先核对磁盘上的正文。
+        // 外部只是把同样的内容重写了一遍的，记下新的修改时间再存；改成了和这里一样的算存好了；内容真的变了才是冲突
+        let disk: TodoDetail | null = null;
+        for (let i = 0; !r.saved && i < SAVE_RECHECKS; i++) {
+          disk = await api.readTodo(this.workspace, this.project, this.id).catch(() => null);
+          if (disk?.content !== this.savedContent) break;
+          this.mtime = disk.mtime;
+          r = await api.saveTodoContent(this.workspace, this.project, this.id, text, this.mtime, false);
+        }
+        if (!r.saved && disk?.content === text) {
+          this.adoptDisk(disk);
+          this.lead?.onSummary(disk.summary);
+          return;
+        }
         if (!r.saved) {
           ok = false;
           this.conflicted = true;
@@ -381,6 +395,17 @@ export class TodoSession {
     this.set({ title });
   }
 
+  /**
+   * 磁盘上的正文没变（外部只是重写了一遍）、或者改成了和这里一样的：只记下新的修改时间和编码，算是存好了的，
+   * 编辑器的内容不换（光标、撤销记录都不动）
+   */
+  private adoptDisk(d: TodoDetail) {
+    this.mtime = d.mtime;
+    this.savedContent = d.content;
+    this.set({ encoding: d.encoding });
+    this.refreshStatus();
+  }
+
   /** 换成磁盘上的正文（外部改过后重新加载）：各编辑器都换 */
   private applyDiskContent(d: TodoDetail) {
     this.content = this.savedContent = d.content;
@@ -420,11 +445,7 @@ export class TodoSession {
       }
       if (d.mtime === this.mtime || this.detached || this.conflicted) return;
       if (d.content === this.savedContent || d.content === this.content) {
-        // 内容没变（只是重写了一遍）、或者改成了和这里一样的：只记下新的修改时间和编码，编辑器的内容不换
-        this.mtime = d.mtime;
-        this.savedContent = d.content;
-        this.set({ encoding: d.encoding });
-        this.refreshStatus();
+        this.adoptDisk(d);
       } else if (this.content === this.savedContent) {
         this.applyDiskContent(d);
       } else {
@@ -627,3 +648,9 @@ export class TodoSession {
  * 免得程序在托盘里挂好几天、改了的内容一直只在内存里。auto save 开着时按设置的间隔（不超过 1 小时）
  */
 export const FALLBACK_SAVE_SECS = 3600;
+
+/**
+ * 保存时修改时间对不上、磁盘上的正文却没变（外部只是重写了一遍）时，记下新的修改时间再存，最多再试这么多次：
+ * 外部一直在重写同样的内容时不会没完没了地试，试完了还对不上的算冲突
+ */
+const SAVE_RECHECKS = 3;

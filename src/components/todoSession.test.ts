@@ -182,6 +182,57 @@ describe("窗口获得焦点时核对磁盘", () => {
   });
 });
 
+// 监听不可用（网络盘）或者还没等到刷新就保存了：保存时才发现修改时间对不上，同样先核对内容
+describe("保存时发现文件在外部被写过", () => {
+  it("外部只是把同样的内容重写了一遍（网盘同步）：不算冲突，照常存上", async () => {
+    const m = member();
+    const s = await open(m);
+    s.setContent("原来的\n我加的\n");
+    writeOutside("原来的\n");
+    expect(await s.flush()).toBe(true);
+    expect(s.getState()).toMatchObject({ conflict: false, status: "saved" });
+    expect(disk.content).toBe("原来的\n我加的\n");
+    expect(m.reset).not.toHaveBeenCalled();
+  });
+
+  it("外部改成了和这里一样的：算存好了，不再写一遍；之后照常保存", async () => {
+    const m = member();
+    const s = await open(m);
+    s.setContent("原来的\n我加的\n");
+    writeOutside("原来的\n我加的\n");
+    const mtime = disk.mtime;
+    expect(await s.flush()).toBe(true);
+    expect(s.getState()).toMatchObject({ conflict: false, status: "saved" });
+    expect(disk.mtime).toBe(mtime);
+    s.setContent("原来的\n我加的\n又加的\n");
+    expect(await s.flush()).toBe(true);
+    expect(disk.content).toBe("原来的\n我加的\n又加的\n");
+  });
+
+  it("外部真的改了内容：弹出冲突对话框，不存、正在编辑的内容不动", async () => {
+    const m = member();
+    const s = await open(m);
+    s.setContent("原来的\n我加的\n");
+    writeOutside("外部改的\n");
+    expect(await s.flush()).toBe(false);
+    expect(s.getState().conflict).toBe(true);
+    expect(disk.content).toBe("外部改的\n");
+    expect(s.currentDoc()).toBe("原来的\n我加的\n");
+  });
+
+  it("离开时才发现、外部只是重写了同样的内容：照常存上，不另存为新待办", async () => {
+    const m = member();
+    const s = await open(m);
+    s.setContent("原来的\n我加的\n");
+    writeOutside("原来的\n");
+    close(s, m);
+    await settle();
+    expect(disk.content).toBe("原来的\n我加的\n");
+    expect(api.createTodo).not.toHaveBeenCalled();
+    expect(m.notice).not.toHaveBeenCalled();
+  });
+});
+
 describe("冲突时选「另存为新待办」", () => {
   it("这里的正文存成同一项目里的「（我的版本）」，复制一份这条的图片；这一条换成外部的版本", async () => {
     const m = member();
