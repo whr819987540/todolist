@@ -143,4 +143,11 @@ describe("哪些表格渲染", () => {
     const nested = ["- 列表项", "", "  | a | b |", "  |---|---|", "  | 1 | 2 |", "", "> | c | d |", "> |---|---|", "> | 3 | 4 |"].join("\n");
     expect(tablesOf(nested).tables).toEqual([]);
   });
+
+  it("紧跟在已完成任务后面的表格标记为 done，有空行或未完成任务后面时不标记", () => {
+    const withDone = ["- [x] 核对", "| a | b |", "|---|---|", "| 1 | 2 |", "- [ ] 下一项", "| c | d |", "|---|---|", "| 3 | 4 |"].join("\n");
+    expect(tablesOf(withDone).tables.map((t) => t.done)).toEqual([true, false]);
+    const afterBlank = ["- [x] 核对", "", "| a | b |", "|---|---|", "| 1 | 2 |"].join("\n");
+    expect(tablesOf(afterBlank).tables.map((t) => t.done)).toEqual([false]);
+  });
 });

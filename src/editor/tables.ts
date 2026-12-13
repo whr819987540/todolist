@@ -11,6 +11,7 @@ import { Decoration, type DecorationSet, EditorView, ViewPlugin, WidgetType } fr
 import type { SyntaxNode } from "@lezer/common";
 import { ImageWidget } from "./images";
 import { linkOpener, linkTarget } from "./links";
+import { doneTaskRanges, inDoneRanges } from "./taskDone";
 
 // 实时渲染时的 GFM 表格（docs/requirements.md「待办内容 → 表格」）：光标（选区）不在表格里时，整个表格换成渲染后的
 // <table>（表头加粗、按分隔行对齐，单元格里的加粗、斜体、删除线、高亮、行内代码、链接、图片也渲染），在表格里时显示原文。
@@ -188,15 +189,19 @@ export interface TableBlock {
   from: number;
   to: number;
   model: TableModel;
+  /** 落在已完成任务的范围内（渲染时加删除线、变灰） */
+  done: boolean;
 }
 
 export function tableBlocks(state: EditorState): TableBlock[] {
   const out: TableBlock[] = [];
   const { doc } = state;
-  for (let n = syntaxTree(state).topNode.firstChild; n; n = n.nextSibling) {
+  const tree = syntaxTree(state);
+  const doneRanges = doneTaskRanges(state, tree);
+  for (let n = tree.topNode.firstChild; n; n = n.nextSibling) {
     if (n.name !== "Table") continue;
     const from = doc.lineAt(n.from).from;
-    out.push({ from, to: doc.lineAt(n.to).to, model: tableModel(state, n, from) });
+    out.push({ from, to: doc.lineAt(n.to).to, model: tableModel(state, n, from), done: inDoneRanges(doneRanges, from) });
   }
   return out;
 }
@@ -258,17 +263,18 @@ class TableWidget extends WidgetType {
     /** 表格的原文：一样时不重新画 */
     readonly source: string,
     readonly model: TableModel,
+    readonly done = false,
   ) {
     super();
   }
 
   eq(other: TableWidget) {
-    return other.source === this.source;
+    return other.source === this.source && other.done === this.done;
   }
 
   toDOM(view: EditorView) {
     const wrap = document.createElement("div");
-    wrap.className = "cm-md-table-wrap";
+    wrap.className = this.done ? "cm-md-table-wrap cm-md-table-done" : "cm-md-table-wrap";
     const table = document.createElement("table");
     table.className = "cm-md-table";
     const { align, header, rows } = this.model;
@@ -329,9 +335,9 @@ interface TablesState {
 function decorate(state: EditorState, tables: TableBlock[], focused: boolean): Pick<TablesState, "shown" | "decorations"> {
   const shown = renderedTables(tables, focused ? state.selection.ranges : null);
   const ranges: Range<Decoration>[] = shown.map((t) =>
-    Decoration.replace({ widget: new TableWidget(state.sliceDoc(t.from, t.to), t.model), block: true }).range(t.from, t.to),
+    Decoration.replace({ widget: new TableWidget(state.sliceDoc(t.from, t.to), t.model, t.done), block: true }).range(t.from, t.to),
   );
-  return { shown: shown.map((t) => t.from).join(","), decorations: Decoration.set(ranges) };
+  return { shown: shown.map((t) => `${t.from}:${t.done ? 1 : 0}`).join(","), decorations: Decoration.set(ranges) };
 }
 
 const tablesField = StateField.define<TablesState>({

@@ -13,6 +13,7 @@ import { ImageWidget } from "./images";
 import { keepCaretVisible, leftOverIndent } from "./listCaret";
 import { type ListLine, type ListMarker, listLine, listLineStyle, markerParts, type QuoteGroup, quoteGroups } from "./listLayout";
 import { linkTarget } from "./links";
+import { doneRangeOverlapping, doneTaskRanges, inDoneRanges } from "./taskDone";
 
 // 实时渲染（类似 Typora / Obsidian）：正文始终是原样的 Markdown 文本，只是把 **、==、#、> 这类标记藏起来，
 // 列表符号、任务框、分隔线、图片换成对应的样子（表格在 tables.ts）。光标（或选区）碰到的元素显示原文，方便修改
@@ -28,28 +29,29 @@ const emWidth = (n: number) => `calc(var(--fs-editor) * ${n})`;
 class BulletWidget extends WidgetType {
   /**
    * slot：放在行首那一格里的列表符号，是那一格的宽度（em）；0 是同一行里排不进格子的列表符号，照原来的宽度排。
-   * struck：这一项整段划掉了，符号连同后面到正文的空当一起划掉
+   * struck：这一项整段划掉了，符号连同后面到正文的空当一起划掉；done：落在已完成任务的范围内，划掉且变灰
    */
   constructor(
     readonly level: number,
     readonly slot: number,
     readonly struck = false,
+    readonly done = false,
   ) {
     super();
   }
   eq(other: BulletWidget) {
-    return other.level === this.level && other.slot === this.slot && other.struck === this.struck;
+    return other.level === this.level && other.slot === this.slot && other.struck === this.struck && other.done === this.done;
   }
   toDOM() {
     const el = document.createElement("span");
     const bullet = BULLETS[this.level % BULLETS.length];
     if (!this.slot) {
-      el.className = "cm-md-bullet";
+      el.className = ["cm-md-bullet", this.struck && "cm-md-li-struck", this.done && "cm-md-li-done"].filter(Boolean).join(" ");
       el.textContent = bullet;
       return el;
     }
     // 符号后面到正文的空当用字间距而不是内边距，删除线才画得过去
-    el.className = this.struck ? "cm-md-li-bullet cm-md-li-struck" : "cm-md-li-bullet";
+    el.className = ["cm-md-li-bullet", this.struck && "cm-md-li-struck", this.done && "cm-md-li-done"].filter(Boolean).join(" ");
     el.style.width = emWidth(this.slot);
     const glyph = el.appendChild(document.createElement("span"));
     glyph.className = "cm-md-li-glyph";
@@ -62,21 +64,22 @@ class BulletWidget extends WidgetType {
   }
 }
 
-/** 有序列表的序号（光标没碰到时）：看上去和原文一样，靠右放在那一格里；struck：这一项整段划掉了，序号也划掉 */
+/** 有序列表的序号（光标没碰到时）：看上去和原文一样，靠右放在那一格里；struck / done：整段划掉或在已完成任务范围内 */
 class NumberWidget extends WidgetType {
   constructor(
     readonly text: string,
     readonly slot: number,
     readonly struck = false,
+    readonly done = false,
   ) {
     super();
   }
   eq(other: NumberWidget) {
-    return other.text === this.text && other.slot === this.slot && other.struck === this.struck;
+    return other.text === this.text && other.slot === this.slot && other.struck === this.struck && other.done === this.done;
   }
   toDOM() {
     const el = document.createElement("span");
-    el.className = this.struck ? "cm-md-li-num cm-md-li-struck" : "cm-md-li-num";
+    el.className = ["cm-md-li-num", this.struck && "cm-md-li-struck", this.done && "cm-md-li-done"].filter(Boolean).join(" ");
     el.style.width = emWidth(this.slot);
     const num = el.appendChild(document.createElement("span"));
     num.className = "cm-md-li-numtext";
@@ -219,12 +222,19 @@ function cachedDeco(key: string, make: () => Decoration) {
 
 /**
  * 显示原文时的列表符号 / 序号：仍占行首那一格，正文不左右跳。task：原文里有任务框（"- [x] "），字距收紧一点才放得下；
- * struck：这一项整段划掉了，原文的符号也划掉
+ * struck：这一项整段划掉了，原文的符号也划掉；done：落在已完成任务的范围内，划掉且变灰
  */
-const markSlot = (slot: number, task: boolean, struck: boolean) =>
-  cachedDeco(`mark ${slot} ${task} ${struck}`, () =>
+const markSlot = (slot: number, task: boolean, struck: boolean, done: boolean) =>
+  cachedDeco(`mark ${slot} ${task} ${struck} ${done}`, () =>
     Decoration.mark({
-      class: ["cm-md-li-mark", task && "cm-md-li-mark-task", struck && "cm-md-li-struck"].filter(Boolean).join(" "),
+      class: [
+        "cm-md-li-mark",
+        task && "cm-md-li-mark-task",
+        struck && "cm-md-li-struck",
+        done && "cm-md-li-done",
+      ]
+        .filter(Boolean)
+        .join(" "),
       attributes: { style: `min-width: ${emWidth(slot)}` },
     }),
   );
@@ -273,19 +283,21 @@ function buildPreview(view: EditorView, sel: readonly SelectionRange[] | null): 
 
   // 列表：每一行的悬挂缩进、藏起行首的缩进；行首的列表符号放进那一格（光标碰到时显示原文，仍在那一格里）
   const tree = syntaxTree(state);
+  const doneRanges = doneTaskRanges(state, tree);
   const lineMarks = new Set<number>();
   const marker = (m: ListMarker) => {
     lineMarks.add(m.from);
+    // 落在已完成任务范围内的普通列表项（如任务下的 1. / 2. / -），序号和列表符号连同文字一起划掉、变灰；任务框是控件不划
+    const done = !m.task && inDoneRanges(doneRanges, m.from);
     for (const p of markerParts(m, touches)) {
       if (p.kind === "bullet")
-        out.push(Decoration.replace({ widget: new BulletWidget(m.bulletLevel, m.slot, m.struck) }).range(p.from, p.to));
+        out.push(Decoration.replace({ widget: new BulletWidget(m.bulletLevel, m.slot, m.struck, done) }).range(p.from, p.to));
       else if (p.kind === "number")
-        out.push(Decoration.replace({ widget: new NumberWidget(doc.sliceString(m.from, m.to), m.slot, m.struck) }).range(p.from, p.to));
-      else if (p.kind === "raw") outer.push(markSlot(m.slot, !!m.task && !m.ordered, m.struck).range(p.from, p.to));
+        out.push(Decoration.replace({ widget: new NumberWidget(doc.sliceString(m.from, m.to), m.slot, m.struck, done) }).range(p.from, p.to));
+      else if (p.kind === "raw") outer.push(markSlot(m.slot, !!m.task && !m.ordered, m.struck, done).range(p.from, p.to));
       else if (p.kind === "box") out.push(Decoration.replace({ widget: new TaskWidget(!!m.task?.checked, !m.ordered) }).range(p.from, p.to));
       else if (p.kind === "rawBox") outer.push(taskSlot.range(p.from, p.to));
-      else if (p.kind === "hide") hide(p.from, p.to);
-      else out.push(taskDone.range(p.from, p.to));
+      else hide(p.from, p.to);
     }
   };
   // 行首的引用标记（下面逐个节点处理时跳过这些）
@@ -294,21 +306,39 @@ function buildPreview(view: EditorView, sel: readonly SelectionRange[] | null): 
     const l = listLine(state, line, tree);
     const raw = touches(line.from, line.to);
     // 行首的 >：光标在这一行时显示出来（不占文字的位置），否则藏起来；套着的引用空当按层数加宽，光标进出都一样
-    for (const g of quoteGroups(state, line, tree, l?.hidden ?? [])) {
+    const qGroups = quoteGroups(state, line, tree, l?.hidden ?? []);
+    for (const g of qGroups) {
       for (let p = g.from; p < g.to; p++) quoteMarks.add(p);
       if (raw) out.push(Decoration.replace({ widget: new QuoteMarksWidget(doc.sliceString(g.from, g.to), g.count, g.kind) }).range(g.from, g.to));
       else hide(g.from, g.to);
       if (g.kind === "gutter" && g.count > 1) out.push(quoteLevels(g.count).range(line.from));
     }
-    if (!l) return;
-    out.push(listLineDeco(l).range(line.from));
-    for (const h of l.hidden) hide(h.from, h.to);
-    l.markers.forEach(marker);
-    const q = l.quoteMark;
-    if (q) {
-      quoteMarks.add(q.from);
-      const text = raw ? doc.sliceString(q.from, q.to) : "";
-      out.push(Decoration.replace({ widget: new QuoteGapWidget(text) }).range(q.from, q.to));
+    if (l) {
+      out.push(listLineDeco(l).range(line.from));
+      for (const h of l.hidden) hide(h.from, h.to);
+      l.markers.forEach(marker);
+      const q = l.quoteMark;
+      if (q) {
+        quoteMarks.add(q.from);
+        const text = raw ? doc.sliceString(q.from, q.to) : "";
+        out.push(Decoration.replace({ widget: new QuoteGapWidget(text) }).range(q.from, q.to));
+      }
+    }
+    // 已完成的任务项（连同其与下一个任务项之间的内容）：正文加删除线、变灰
+    const doneRange = doneRangeOverlapping(doneRanges, line.from, line.to);
+    if (doneRange) {
+      const segTo = Math.min(doneRange.to, line.to);
+      let segFrom: number;
+      if (doneRange.from >= line.from) {
+        segFrom = doneRange.from;
+      } else if (l) {
+        segFrom = Math.max(doneRange.from, l.textFrom);
+      } else {
+        let p = qGroups.length ? qGroups[qGroups.length - 1].to : line.from;
+        while (p < segTo && (doc.sliceString(p, p + 1) === " " || doc.sliceString(p, p + 1) === "\t")) p++;
+        segFrom = Math.max(doneRange.from, p);
+      }
+      if (segTo > segFrom) out.push(taskDone.range(segFrom, segTo));
     }
   });
 
@@ -370,7 +400,7 @@ function buildPreview(view: EditorView, sel: readonly SelectionRange[] | null): 
             if (touchesLines(node.from, node.to)) return false;
             const [open, close] = node.getChildren("LinkMark");
             const alt = open && close ? doc.sliceString(open.to, close.from) : "";
-            const widget = new ImageWidget(linkTarget(state, node) ?? "", alt);
+            const widget = new ImageWidget(linkTarget(state, node) ?? "", alt, inDoneRanges(doneRanges, node.from));
             out.push(Decoration.replace({ widget }).range(node.from, node.to));
             return false;
           }
@@ -417,14 +447,14 @@ function buildPreview(view: EditorView, sel: readonly SelectionRange[] | null): 
               const checked = /x/i.test(doc.sliceString(marker.from, marker.to));
               const end = marker.to + (isSpace(marker.to) ? 1 : 0);
               out.push(Decoration.replace({ widget: new TaskWidget(checked, false) }).range(marker.from, end));
-              if (checked && task.to > end) out.push(taskDone.range(end, task.to));
               return;
             }
             if (bullet && !touches(node.from, node.to)) {
               let level = 0;
               for (let p = node.parent?.parent?.parent; p; p = p.parent) if (p.name === "BulletList") level++;
+              const done = inDoneRanges(doneRanges, node.from);
               out.push(
-                Decoration.replace({ widget: new BulletWidget(level, 0) }).range(
+                Decoration.replace({ widget: new BulletWidget(level, 0, false, done) }).range(
                   node.from,
                   node.to + (isSpace(node.to) ? 1 : 0),
                 ),

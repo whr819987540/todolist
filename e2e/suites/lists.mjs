@@ -325,6 +325,118 @@ export default async function (t) {
   await t.until(() => t.read("工作/需求/A.md") === DOC);
   check("只改显示：正文按原样保存，行首的空格一个不少", typed && t.read("工作/需求/A.md") === DOC);
 
+  // 连续任务列表里已完成的任务项：与下一个任务项之间的所有连续内容（换行正文、没缩进的有序列表含序号、缩进的第二段和子任务、表格）都加删除线，
+  // 空行打断，点击任务框实时切换（放在输入法检查前面，测试壳也能跑到）
+  const TASK_DOC = [
+    "- [ ] ",
+    "第一条未完成",
+    "- [x] ",
+    "路径与说明",
+    "1. 没缩进的有序项一",
+    "2. 没缩进的有序项二",
+    "有序项后的续行",
+    "- [ ] ",
+    "下一条未完成",
+    "",
+    "- [x] 带第二段和子任务的父任务",
+    "",
+    "  缩进的第二段",
+    "  - [ ] 缩进的子任务",
+    "- [ ] 下一个父任务",
+    "",
+    "- [x] 空行打断的任务",
+    "",
+    "空行后的普通段落",
+    "- [ ] 下一组任务",
+    "",
+    "- [x] 带表格的任务",
+    "| 列一 | 列二 |",
+    "| --- | --- |",
+    "| 值一 | 值二 |",
+    "- [ ] 表格后的任务",
+  ].join("\n");
+  await m.ev(`const v = view(); v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: ${JSON.stringify(TASK_DOC)} } });
+    v.contentDOM.blur(); v.scrollDOM.scrollTop = 0; await sleep(300); return 1`);
+  const taskStyles = () =>
+    m.ev(`const v = view();
+      const lineOf = (text) => {
+        for (let n = 1; n <= v.state.doc.lines; n++) if (v.state.doc.line(n).text.includes(text)) return n;
+        return 0;
+      };
+      const inspect = async (text) => {
+        const n = lineOf(text);
+        const line = v.state.doc.line(n);
+        const block = v.lineBlockAt(line.from);
+        v.scrollDOM.scrollTop = Math.max(0, block.top - 40);
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const at = v.domAtPos(line.to - 1).node;
+        const el = at.nodeType === 3 ? at.parentElement : at;
+        const cmLine = el.closest(".cm-line");
+        const mark = cmLine?.querySelector(".cm-md-li-num, .cm-md-li-bullet");
+        return {
+          text: getComputedStyle(el).textDecorationLine,
+          mark: mark ? getComputedStyle(mark).textDecorationLine : null,
+        };
+      };
+      const out = {};
+      for (const k of ["第一条未完成", "路径与说明", "没缩进的有序项一", "没缩进的有序项二", "有序项后的续行", "下一条未完成",
+        "带第二段和子任务的父任务", "缩进的第二段", "缩进的子任务", "下一个父任务", "空行打断的任务", "空行后的普通段落"]) {
+        out[k] = await inspect(k);
+      }
+      const tbl = document.querySelector(".cm-md-table-wrap");
+      const td = tbl?.querySelector("td");
+      out.table = { done: !!tbl?.classList.contains("cm-md-table-done"), td: td ? getComputedStyle(td).textDecorationLine : null };
+      return out;`);
+  let ts = await taskStyles();
+  check(
+    "连续任务列表里勾掉的项：换行后的正文、没缩进的有序列表（含序号）和续行都加删除线，前后未完成项不划",
+    !struck(ts["第一条未完成"].text) &&
+      struck(ts["路径与说明"].text) &&
+      struck(ts["没缩进的有序项一"].text) &&
+      struck(ts["没缩进的有序项一"].mark) &&
+      struck(ts["没缩进的有序项二"].text) &&
+      struck(ts["没缩进的有序项二"].mark) &&
+      struck(ts["有序项后的续行"].text) &&
+      !struck(ts["下一条未完成"].text),
+    ts,
+  );
+  check(
+    "父任务勾掉时缩进的第二段和子任务一并划掉；未缩进的空行打断，空行后的普通段落不划；紧跟的表格加删除线",
+    struck(ts["带第二段和子任务的父任务"].text) &&
+      struck(ts["缩进的第二段"].text) &&
+      struck(ts["缩进的子任务"].text) &&
+      !struck(ts["下一个父任务"].text) &&
+      struck(ts["空行打断的任务"].text) &&
+      !struck(ts["空行后的普通段落"].text) &&
+      ts.table.done &&
+      struck(ts.table.td),
+    ts,
+  );
+  // 点击第 3 行（- [x] ）和表格前的任务框取消勾选：整段删除线和表格的删除线立即去掉
+  await m.ev(`const v = view(); v.scrollDOM.scrollTop = 0; await sleep(100);
+    const box = (n) => { const at = v.domAtPos(v.state.doc.line(n).from).node;
+      return (at.nodeType === 3 ? at.parentElement : at).closest(".cm-line").querySelector("input[type=checkbox]"); };
+    box(3).click();
+    const tblTask = (() => { for (let n = 1; n <= v.state.doc.lines; n++) if (v.state.doc.line(n).text.includes("带表格的任务")) return n; return 0; })();
+    v.scrollDOM.scrollTop = v.lineBlockAt(v.state.doc.line(tblTask).from).top - 40;
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    box(tblTask).click();
+    await sleep(200); return 1`);
+  ts = await taskStyles();
+  check(
+    "取消勾选任务框后，后面原本连带划掉的文字、有序列表和表格立即去掉删除线",
+    !struck(ts["路径与说明"].text) &&
+      !struck(ts["没缩进的有序项一"].text) &&
+      !struck(ts["没缩进的有序项一"].mark) &&
+      !struck(ts["有序项后的续行"].text) &&
+      !ts.table.done &&
+      !struck(ts.table.td),
+    ts,
+  );
+  // 恢复 DOC 给后面的输入法、回车检查用
+  await m.ev(`const v = view(); v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: ${JSON.stringify(DOC)} } });
+    v.contentDOM.blur(); await sleep(200); return 1`);
+
   // 输入法：在有序列表项的正文开头打拼音（这里是回车续出来的空项），序号不动、拼音不跑进序号那一格
   await m.ev(`const v = view(); v.focus(); v.dispatch({ selection: { anchor: v.state.doc.line(${L.h9}).to } }); return 1`);
   await m.press("End");

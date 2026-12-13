@@ -369,8 +369,8 @@ describe("列表符号什么时候显示原文", () => {
     expect(parts("10. 甲", 4)).toEqual(["number:10. "]);
   });
 
-  it("无序任务：碰到符号到任务框时整个显示原文，否则是复选框；做完的划掉", () => {
-    expect(parts("- [x] 甲", null)).toEqual(["hide:- ", "box:[x] ", "done:甲"]);
+  it("无序任务：碰到符号到任务框时整个显示原文，否则是复选框", () => {
+    expect(parts("- [x] 甲", null)).toEqual(["hide:- ", "box:[x] "]);
     expect(parts("- [x] 甲", 3)).toEqual(["raw:- [x] "]);
   });
 

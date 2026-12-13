@@ -166,21 +166,24 @@ export class ImageWidget extends WidgetType {
   constructor(
     readonly src: string,
     readonly alt: string,
+    /** 落在已完成任务的范围内：图片变淡，占位框加删除线 */
+    readonly done = false,
   ) {
     super();
   }
 
   eq(other: ImageWidget) {
-    return other.src === this.src && other.alt === this.alt;
+    return other.src === this.src && other.alt === this.alt && other.done === this.done;
   }
 
   toDOM(view: EditorView) {
+    const cls = (base: string) => (this.done ? `${base} cm-md-image-done` : base);
     const box = document.createElement("span");
-    box.className = "cm-md-image";
+    box.className = cls("cm-md-image");
     box.title = this.src;
     const resolver = view.state.facet(imageResolver);
     const fail = (why: string) => {
-      box.className = "cm-md-image-error";
+      box.className = cls("cm-md-image-error");
       box.textContent = `图片无法显示：${why}${this.alt ? `（${this.alt}）` : ""}`;
       view.requestMeasure();
     };
@@ -198,7 +201,7 @@ export class ImageWidget extends WidgetType {
       };
       img.onerror = () => fail(/^https?:/i.test(url) ? "网络图片加载失败" : "图片加载失败（格式不支持或文件已损坏）");
       img.src = url;
-      box.className = "cm-md-image";
+      box.className = cls("cm-md-image");
       box.replaceChildren(img);
     };
     if (!resolver) {
@@ -207,7 +210,7 @@ export class ImageWidget extends WidgetType {
     }
     const cached = resolver.cached(this.src);
     if (cached) show(cached);
-    else box.className = "cm-md-image cm-md-image-loading";
+    else box.className = cls("cm-md-image cm-md-image-loading");
     resolver.resolve(this.src).then((r) => ("url" in r ? show(r.url) : fail(r.error)));
     return box;
   }

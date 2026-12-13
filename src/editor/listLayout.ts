@@ -25,8 +25,8 @@ export interface ListMarker {
   from: number;
   to: number;
   ordered: boolean;
-  /** 任务框 [ ] / [x]（from–to 是方括号）和这一项的整段文字（做完的划掉） */
-  task: { from: number; to: number; checked: boolean; textTo: number } | null;
+  /** 任务框 [ ] / [x]（from–to 是方括号）和勾没勾 */
+  task: { from: number; to: number; checked: boolean } | null;
   /** 正文开头：列表符号（和任务框）后面的空格之后 */
   contentFrom: number;
   /** 嵌在几层无序列表里（0 起），决定符号的样子 */
@@ -69,7 +69,7 @@ function columnAt(text: string, index: number): number {
 }
 
 /** 列表符号后面正文开始的位置（不含任务框）：符号后面 1–4 格空白；没有正文或空了 5 格以上时算一格 */
-function afterMark(state: EditorState, mark: SyntaxNode): number {
+export function afterMark(state: EditorState, mark: SyntaxNode): number {
   const line = state.doc.lineAt(mark.from);
   const at = mark.to - line.from;
   const space = /^[ \t]*/.exec(line.text.slice(at))![0];
@@ -142,7 +142,7 @@ function markerOf(state: EditorState, item: SyntaxNode, tree: Tree): ListMarker 
   let task: ListMarker["task"] = null;
   if (taskNode && box && box.from === contentFrom) {
     contentFrom = box.to + (state.sliceDoc(box.to, box.to + 1) === " " ? 1 : 0);
-    task = { from: box.from, to: box.to, checked: /x/i.test(state.sliceDoc(box.from, box.to)), textTo: taskNode.to };
+    task = { from: box.from, to: box.to, checked: /x/i.test(state.sliceDoc(box.from, box.to)) };
   }
   let bulletLevel = 0;
   for (let p = item.parent?.parent; p; p = p.parent) if (p.name === "BulletList") bulletLevel++;
@@ -281,9 +281,9 @@ export function listLineStyle(l: ListLine): string {
 export type MarkerPart = {
   /**
    * bullet：换成符号；number：序号（照原文的数字）；raw：显示原文，仍占那一格；box：复选框；
-   * rawBox：有序任务的 [ ] 原文，占任务框那么宽；hide：藏起来；done：做完的任务的文字（划掉、变灰）
+   * rawBox：有序任务的 [ ] 原文，占任务框那么宽；hide：藏起来
    */
-  kind: "bullet" | "number" | "raw" | "box" | "rawBox" | "hide" | "done";
+  kind: "bullet" | "number" | "raw" | "box" | "rawBox" | "hide";
   from: number;
   to: number;
 };
@@ -313,7 +313,6 @@ export function markerParts(m: ListMarker, touches: (from: number, to: number) =
     parts.push({ kind: "bullet", from: m.from, to: m.contentFrom });
     return parts;
   }
-  if (task.checked && task.textTo > m.contentFrom) parts.push({ kind: "done", from: m.contentFrom, to: task.textTo });
   return parts;
 }
 

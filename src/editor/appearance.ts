@@ -125,6 +125,9 @@ const theme = EditorView.theme({
   ".cm-md-li-mark-task": { letterSpacing: "-0.05em" },
   // 整段划掉的项：列表符号、序号连同后面的空当也划掉（删除线用这一行文字的颜色）
   ".cm-md-li-struck": { textDecoration: "line-through" },
+  // 落在已完成任务范围内的列表符号 / 序号：删除线和颜色同已完成任务的正文
+  ".cm-md-li-done": { color: "var(--c-text-3)", textDecoration: "line-through" },
+  ".cm-md-li-done .cm-md-li-glyph": { color: "var(--c-text-3)" },
   ".cm-md-li-taskmark": {
     display: "inline-block",
     minWidth: "var(--md-task)",
@@ -168,6 +171,7 @@ const theme = EditorView.theme({
   },
   ".cm-md-task-slot": { marginLeft: "calc(var(--md-indent) - var(--md-task))" },
   ".cm-md-task-done": { color: "var(--c-text-3)", textDecoration: "line-through" },
+  ".cm-md-task-done.cm-md-link, .cm-md-task-done.cm-md-u": { textDecoration: "underline line-through" },
   ".cm-md-hr": {
     display: "inline-block",
     width: "100%",
@@ -202,6 +206,8 @@ const theme = EditorView.theme({
     lineHeight: "1.9",
     cursor: "text",
   },
+  ".cm-md-image-done img": { opacity: "0.55" },
+  ".cm-md-image-error.cm-md-image-done": { textDecoration: "line-through" },
   // 从资源管理器拖进图片时，放下的位置
   ".cm-drop-caret": { borderLeft: "2px solid var(--c-primary)", marginLeft: "-1px" },
   // 表格（tables.ts）：很宽时在编辑区里横着滚动，不撑破编辑区
@@ -224,6 +230,10 @@ const theme = EditorView.theme({
   ".cm-md-table th": { fontWeight: "600", backgroundColor: "var(--c-hover)" },
   ".cm-md-table tbody tr:nth-child(even)": { backgroundColor: "var(--c-fill)" },
   ".cm-md-table a": { color: "var(--c-primary)" },
+  // 落在已完成任务范围内的表格：文字变灰、加删除线，图片变淡
+  ".cm-md-table-done": { color: "var(--c-text-3)" },
+  ".cm-md-table-done th, .cm-md-table-done td": { textDecoration: "line-through" },
+  ".cm-md-table-done img": { opacity: "0.55" },
 });
 
 const lineDecos = new Map<string, Decoration>();
