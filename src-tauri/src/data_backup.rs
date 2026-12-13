@@ -884,16 +884,33 @@ pub fn run_auto(
     Ok(AutoLocal::Done(packed))
 }
 
-/// 把本地的备份上传到 WebDAV（边读边发，不整个读进内存），然后远程目录里的数据备份只留最近 keep 份
-pub async fn upload(dav: &WebDav, path: &Path, name: &str, keep: Option<usize>) -> Result<()> {
-    dav.upload_file(name, path).await?;
-    if let Some(keep) = keep {
-        let list = backup::backups(dav.list().await?);
-        for old in remote_to_prune(&list, keep, Local::now()) {
-            dav.delete(&old).await?;
+/// 把本地的备份上传到 WebDAV（边读边发，不整个读进内存）
+pub async fn upload(dav: &WebDav, path: &Path, name: &str) -> Result<()> {
+    dav.upload_file(name, path).await
+}
+
+/// 自动备份：把本地的备份上传到 WebDAV，然后远程目录里的数据备份只留最近 keep 份。
+/// 上传失败是 Err；上传好了、删旧的出了错（列不出远程目录、有的删不掉）不算上传失败，返回 Ok(Some(原因))，
+/// 删不掉的跳过、接着删别的
+pub async fn upload_and_prune(dav: &WebDav, path: &Path, name: &str, keep: usize, now: DateTime<Local>) -> Result<Option<String>> {
+    upload(dav, path, name).await?;
+    Ok(prune_remote(dav, keep, now).await.err())
+}
+
+/// 远程目录里的数据备份只留最近 keep 份（remote_to_prune）；有删不掉的跳过、接着删别的，最后说有几份没删掉
+async fn prune_remote(dav: &WebDav, keep: usize, now: DateTime<Local>) -> Result<()> {
+    let list = backup::backups(dav.list().await?);
+    let mut failed = Vec::new();
+    for old in remote_to_prune(&list, keep, now) {
+        if let Err(e) = dav.delete(&old).await {
+            failed.push((old, e));
         }
     }
-    Ok(())
+    match failed.as_slice() {
+        [] => Ok(()),
+        [(name, e)] => Err(format!("{name} 没删掉：{e}")),
+        [(name, e), ..] => Err(format!("有 {} 份没删掉，如 {name}：{e}", failed.len())),
+    }
 }
 
 /// 自动备份的一次结果是什么
@@ -917,11 +934,13 @@ pub struct AutoRun {
     pub error: Option<String>,
     /// 本地备份好了、上传 WebDAV 失败的原因
     pub webdav_error: Option<String>,
+    /// 上传好了、删 WebDAV 上多出来的旧备份时出错的原因（不算上传失败）
+    pub webdav_prune_error: Option<String>,
 }
 
 impl AutoRun {
     pub fn new(outcome: Outcome) -> Self {
-        Self { time: now_ms(), outcome, name: None, error: None, webdav_error: None }
+        Self { time: now_ms(), outcome, name: None, error: None, webdav_error: None, webdav_prune_error: None }
     }
 }
 
@@ -2016,7 +2035,7 @@ mod tests {
         }
         let dest = tmp.0.join(file_name(time(8)));
         let packed = pack(&s, &dest, time(8)).unwrap();
-        run(upload(&dav, &dest, &packed.name, Some(2))).unwrap();
+        assert_eq!(run(upload_and_prune(&dav, &dest, &packed.name, 2, time(8))).unwrap(), None);
         // 数据备份只留最近 2 份，设置备份不算、不删
         assert_eq!(
             server.names("TodoList"),
@@ -2024,7 +2043,7 @@ mod tests {
         );
         assert_eq!(server.state.lock().unwrap().files["/dav/TodoList/TodoList-data-20261009-083012.zip"], fs::read(&dest).unwrap());
         // 手动上传的不删别的
-        run(upload(&dav, &dest, "TodoList-data-20261010-000000.zip", None)).unwrap();
+        run(upload(&dav, &dest, "TodoList-data-20261010-000000.zip")).unwrap();
         assert_eq!(server.names("TodoList").len(), 4);
         // 从 WebDAV 下载下来恢复
         s.create_workspace("后来建的").unwrap();
@@ -2035,6 +2054,56 @@ mod tests {
         clean_staging(&staging);
         assert_eq!((r.workspaces, r.todos), (2, 2));
         assert!(!s.root().join("后来建的").exists() && !staging.exists());
+    }
+
+    /// docs/requirements.md「自动备份」：上传好了、删 WebDAV 上的旧备份失败不算上传失败，分开报；
+    /// 删不掉的跳过，接着删别的。上传失败的不删
+    #[test]
+    fn remote_prune_errors_are_not_upload_errors() {
+        use crate::webdav::fake;
+        use tauri::async_runtime::block_on as run;
+        let (tmp, s) = setup("prune-errors");
+        let server = fake::Server::start();
+        let dav = fake::client(&server, "TodoList");
+        let fail = |rules: &[(&str, &str, Option<&str>, u16)]| {
+            server.state.lock().unwrap().fail =
+                rules.iter().map(|(m, p, d, code)| (m.to_string(), format!("/dav/TodoList/{p}"), d.map(str::to_string), *code)).collect();
+        };
+        for name in ["TodoList-data-20200101-000000.zip", "TodoList-data-20200102-000000.zip", "TodoList-data-20200103-000000.zip"] {
+            run(dav.upload(name, b"old".to_vec())).unwrap();
+        }
+        let upload_at = |h: u32, keep: usize| {
+            let dest = tmp.0.join(file_name(time(h)));
+            let packed = pack(&s, &dest, time(h)).unwrap();
+            run(upload_and_prune(&dav, &dest, &packed.name, keep, time(h)))
+        };
+        // 只留 2 份、最旧的那份删不掉：上传照样成功，删不掉的报出来，第二旧的照样删掉
+        fail(&[("DELETE", "TodoList-data-20200101-000000.zip", None, 403)]);
+        let reason = upload_at(8, 2).unwrap().expect("删不掉的要报出来");
+        assert!(reason.contains("TodoList-data-20200101-000000.zip 没删掉") && reason.contains("HTTP 403"), "{reason}");
+        assert_eq!(
+            server.names("TodoList"),
+            ["TodoList-data-20200101-000000.zip", "TodoList-data-20200103-000000.zip", "TodoList-data-20261009-083012.zip"]
+        );
+        // 几份都删不掉：说一共几份
+        fail(&[
+            ("DELETE", "TodoList-data-20200101-000000.zip", None, 403),
+            ("DELETE", "TodoList-data-20200103-000000.zip", None, 423),
+        ]);
+        let reason = upload_at(9, 1).unwrap().expect("删不掉的要报出来");
+        assert!(reason.starts_with("有 2 份没删掉"), "{reason}");
+        assert_eq!(server.names("TodoList").len(), 3, "最近的 1 份之外，删得掉的 08:30 那份删掉了");
+        // 列不出远程目录：上传好了，报的是删旧的出错
+        fail(&[("PROPFIND", "", Some("1"), 500)]);
+        let reason = upload_at(10, 1).unwrap().expect("列不出来要报出来");
+        assert!(reason.contains("获取备份列表失败"), "{reason}");
+        assert!(server.names("TodoList").contains(&file_name(time(10))));
+        // 上传失败：Err，不去删
+        fail(&[("PUT", &file_name(time(11)), None, 507)]);
+        let before = server.names("TodoList");
+        let err = upload_at(11, 1).unwrap_err();
+        assert!(err.contains("上传失败") && err.contains("空间不足"), "{err}");
+        assert_eq!(server.names("TodoList"), before);
     }
 
     #[test]

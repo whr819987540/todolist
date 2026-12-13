@@ -1413,7 +1413,7 @@ async fn backup_data_to_webdav(app: AppHandle, webdav: State<'_, WebDavStore>) -
     })
     .await;
     let uploaded = match packed {
-        Ok(p) => data_backup::upload(&dav, &tmp, &name, None).await.map(|_| Packed { path: name.clone(), ..p }),
+        Ok(p) => data_backup::upload(&dav, &tmp, &name).await.map(|_| Packed { path: name.clone(), ..p }),
         Err(e) => Err(e),
     };
     let _ = std::fs::remove_file(&tmp);
@@ -1608,10 +1608,20 @@ fn auto_backup_once(app: &AppHandle) {
         Ok(AutoLocal::Done(packed)) => {
             let mut run = AutoRun::new(Outcome::Done);
             if settings.auto_backup_webdav {
+                // 上传失败和上传好了、删远程的旧备份失败分开记：后者不算上传失败
                 let uploaded = app.state::<WebDavStore>().connect().and_then(|dav| {
-                    tauri::async_runtime::block_on(data_backup::upload(&dav, Path::new(&packed.path), &packed.name, Some(keep)))
+                    tauri::async_runtime::block_on(data_backup::upload_and_prune(
+                        &dav,
+                        Path::new(&packed.path),
+                        &packed.name,
+                        keep,
+                        Local::now(),
+                    ))
                 });
-                run.webdav_error = uploaded.err();
+                match uploaded {
+                    Ok(prune_error) => run.webdav_prune_error = prune_error,
+                    Err(e) => run.webdav_error = Some(e),
+                }
             }
             run.name = Some(packed.name);
             run

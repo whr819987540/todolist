@@ -321,6 +321,8 @@ export interface AutoBackupRun {
   error: string | null;
   /** 本地备份好了、上传 WebDAV 失败的原因 */
   webdavError: string | null;
+  /** 上传好了、删 WebDAV 上多出来的旧备份时出错的原因（不算上传失败） */
+  webdavPruneError: string | null;
 }
 
 export interface AutoBackupStatus {

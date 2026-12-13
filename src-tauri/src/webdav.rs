@@ -652,6 +652,8 @@ pub(crate) mod fake {
         pub no_length: bool,
         /// PUT 用了分块传输（Transfer-Encoding: chunked）的次数：这里只按 Content-Length 收
         pub chunked_puts: usize,
+        /// 这些请求回错误：(方法, 路径, 只认这个 Depth（None 是都认）, 状态码)
+        pub fail: Vec<(String, String, Option<String>, u16)>,
         /// GET 这个路径时回一个不带 Content-Length、有 64 MB 的响应，发完（或客户端断开、发不出去）后在 streamed 里记下发出了多少
         pub endless: Option<String>,
         pub streamed: Option<usize>,
@@ -725,6 +727,17 @@ pub(crate) mod fake {
         files.log.push((method.clone(), path.clone(), auth));
         if method == "PUT" && chunked {
             files.chunked_puts += 1;
+        }
+        let depth = header("depth");
+        let failed = files
+            .fail
+            .iter()
+            .find(|(m, p, d, _)| *m == method && *p == path && d.as_ref().is_none_or(|d| Some(d.as_str()) == depth))
+            .map(|(.., code)| *code);
+        if let Some(code) = failed {
+            drop(files);
+            let _ = stream.write_all(format!("HTTP/1.1 {code} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes());
+            return;
         }
         if method == "GET" && files.endless.as_deref() == Some(path.as_str()) {
             drop(files);

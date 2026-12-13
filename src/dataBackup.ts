@@ -130,7 +130,7 @@ export function restoreConfirmText(backup: { time: number; info?: DataBackupInfo
   );
 }
 
-/** 设置里显示的自动备份状态：一行说明，出错时另有一行原因 */
+/** 设置里显示的自动备份状态：一行说明，出错时另有一行原因（上传 WebDAV 失败和上传好了、删远程的旧备份失败分开说） */
 export function autoBackupStatusText(status: AutoBackupStatus, enabled: boolean): { text: string; error: string } {
   const run = status.lastRun;
   let text: string;
@@ -142,5 +142,7 @@ export function autoBackupStatusText(status: AutoBackupStatus, enabled: boolean)
   let error = "";
   if (run?.outcome === "failed") error = `${fullTime(run.time)} 自动备份失败：${run.error ?? "原因不明"}`;
   else if (run?.webdavError) error = `${fullTime(run.time)} 已备份到本地，上传到 WebDAV 失败：${run.webdavError}`;
+  else if (run?.webdavPruneError)
+    error = `${fullTime(run.time)} 已备份到本地并上传到 WebDAV，但 WebDAV 上多出来的旧备份没删干净：${run.webdavPruneError}`;
   return { text, error };
 }

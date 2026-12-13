@@ -222,6 +222,7 @@ describe("提示的文字", () => {
     name: null,
     error: null,
     webdavError: null,
+    webdavPruneError: null,
     ...patch,
   });
 
@@ -299,11 +300,20 @@ describe("提示的文字", () => {
     expect(backup.autoBackupStatusText(status(), false).text).toMatch(/^自动备份已关闭。上次自动备份/);
   });
 
-  it("自动备份失败时写明原因；本地好了、上传 WebDAV 失败另外说明；数据没变化时说明跳过", () => {
+  it("自动备份失败时写明原因；本地好了、上传 WebDAV 失败另外说明，上传好了、删 WebDAV 上的旧备份失败又分开说；数据没变化时说明跳过", () => {
     const failed = backup.autoBackupStatusText(status({ lastRun: run({ outcome: "failed", error: "无法创建备份目录 X：拒绝访问" }) }), true);
     expect(failed.error).toBe("2026-10-10 09:00:00 自动备份失败：无法创建备份目录 X：拒绝访问");
     const upload = backup.autoBackupStatusText(status({ lastRun: run({ webdavError: "用户名或密码错误（HTTP 401）" }) }), true);
     expect(upload.error).toContain("已备份到本地，上传到 WebDAV 失败：用户名或密码错误（HTTP 401）");
+    // 上传好了、删 WebDAV 上的旧备份失败：不说成上传失败
+    const pruned = backup.autoBackupStatusText(
+      status({ lastRun: run({ webdavPruneError: "TodoList-data-20261001-000000.zip 没删掉：删除远程的旧备份失败：文件被锁定（HTTP 423）" }) }),
+      true,
+    );
+    expect(pruned.error).toBe(
+      "2026-10-10 09:00:00 已备份到本地并上传到 WebDAV，但 WebDAV 上多出来的旧备份没删干净：TodoList-data-20261001-000000.zip 没删掉：删除远程的旧备份失败：文件被锁定（HTTP 423）",
+    );
+    expect(pruned.error).not.toContain("上传到 WebDAV 失败");
     const unchanged = backup.autoBackupStatusText(status({ lastRun: run({ outcome: "unchanged" }) }), true);
     expect(unchanged.text).toContain("没有变化");
     expect(unchanged.error).toBe("");
