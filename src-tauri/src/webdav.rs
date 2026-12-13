@@ -5,6 +5,7 @@
 
 use crate::store::{atomic_write, strip_bom};
 use percent_encoding::percent_decode_str;
+use reqwest::header::LOCATION;
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -175,7 +176,10 @@ impl WebDav {
             Some(p) => builder.proxy(p),
             None => builder.no_proxy(),
         };
-        let client = builder.build().map_err(|e| format!("初始化网络连接失败：{e}"))?;
+        let client = builder
+            .redirect(redirect_policy())
+            .build()
+            .map_err(|e| format!("初始化网络连接失败：{e}"))?;
         Ok(Self {
             client,
             base: base_url(&config.url)?,
@@ -214,7 +218,7 @@ impl WebDav {
             .header("Depth", depth)
             .header("Content-Type", "application/xml; charset=utf-8")
             .body(PROPFIND_BODY);
-        send(rb).await
+        self.send(rb).await
     }
 
     /// 测试连接：服务地址是 WebDAV、账号密码正确。返回备份目录是否已经存在
@@ -242,7 +246,7 @@ impl WebDav {
             return Ok(());
         }
         for n in 1..=self.dirs.len() {
-            let status = send(self.request(method(b"MKCOL"), self.dir_url(n))).await?.status();
+            let status = self.send(self.request(method(b"MKCOL"), self.dir_url(n))).await?.status();
             // 405 表示这一级已经存在
             if status != StatusCode::METHOD_NOT_ALLOWED {
                 expect_ok(status, "创建远程目录")?;
@@ -258,7 +262,7 @@ impl WebDav {
             .header("Content-Type", "application/zip")
             .timeout(TRANSFER_TIMEOUT)
             .body(data);
-        expect_ok(send(rb).await?.status(), "上传")
+        expect_ok(self.send(rb).await?.status(), "上传")
     }
 
     /// 备份目录里的文件（不含子目录）；目录还不存在时返回空列表
@@ -298,7 +302,7 @@ impl WebDav {
 
     async fn get(&self, name: &str) -> Result<Response> {
         let rb = self.request(Method::GET, child(&self.backup_dir(), name, false)).timeout(TRANSFER_TIMEOUT);
-        let resp = send(rb).await?;
+        let resp = self.send(rb).await?;
         if resp.status() == StatusCode::NOT_FOUND {
             return Err(format!("远程文件 {name} 不存在，可能已被删除，请刷新列表"));
         }
@@ -308,20 +312,67 @@ impl WebDav {
 
     /// 删除备份目录里的文件（自动备份只留最近几份）；已经不在了不算失败
     pub async fn delete(&self, name: &str) -> Result<()> {
-        let status = send(self.request(Method::DELETE, child(&self.backup_dir(), name, false))).await?.status();
+        let status = self.send(self.request(Method::DELETE, child(&self.backup_dir(), name, false))).await?.status();
         if status == StatusCode::NOT_FOUND {
             return Ok(());
         }
         expect_ok(status, "删除远程的旧备份")
     }
+
+    /// 发请求。服务器要跳转、又没跟过去的（跳到别处的，见 redirect_policy；请求体只能发一次的上传）说清楚跳到了哪里、怎么改地址，
+    /// 不当成别的错误
+    async fn send(&self, rb: RequestBuilder) -> Result<Response> {
+        let resp = rb.send().await.map_err(net_error)?;
+        if resp.status().is_redirection() {
+            let to = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()).and_then(|l| resp.url().join(l).ok());
+            if let Some(to) = to {
+                return Err(self.redirected(resp.url(), &to));
+            }
+        }
+        Ok(resp)
+    }
+
+    /// 请求 from 被服务器转到了 to、没有跟过去时的提示
+    fn redirected(&self, from: &Url, to: &Url) -> String {
+        let mut shown = to.clone();
+        let _ = shown.set_username("");
+        let _ = shown.set_password(None);
+        shown.set_query(None);
+        shown.set_fragment(None);
+        if from.scheme() == "http" && to.scheme() == "https" && from.host_str() == to.host_str() {
+            // 服务地址换成 https 的（端口跟着跳转后的）
+            let mut https = self.base.clone();
+            let _ = https.set_scheme("https");
+            let _ = https.set_port(to.port());
+            return format!("服务器要求用 https 连接（把请求转到了 {shown}），请把服务器地址改成 {https}");
+        }
+        if same_origin(from, to) {
+            return format!("服务器把请求转到了 {shown}，没有跟过去，请检查服务器地址和远程目录");
+        }
+        format!("服务器把请求转到了别的地址 {shown}，为了不把用户名和密码发到别处，没有跟过去。如果那是 WebDAV 的地址，请把服务器地址改成它")
+    }
+}
+
+/// 跳转：协议、主机、端口都一样的照常跟过去（最多 10 次，同 reqwest 默认的）；跳到别处的不跟，包括 http 跳到同一主机的 https。
+/// reqwest 跟到别处时会去掉 Authorization（不把账号密码发给别处），服务器就回 401，提示成了「用户名或密码错误」；
+/// 停下来由 WebDav::send 说清楚跳到了哪里、该怎么改地址
+fn redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let leaves = attempt.previous().last().is_some_and(|prev| !same_origin(prev, attempt.url()));
+        if leaves {
+            attempt.stop()
+        } else {
+            reqwest::redirect::Policy::default().redirect(attempt)
+        }
+    })
+}
+
+fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme() == b.scheme() && a.host_str() == b.host_str() && a.port_or_known_default() == b.port_or_known_default()
 }
 
 fn method(name: &'static [u8]) -> Method {
     Method::from_bytes(name).expect("valid method")
-}
-
-async fn send(rb: RequestBuilder) -> Result<Response> {
-    rb.send().await.map_err(net_error)
 }
 
 /// reqwest 的错误信息只有一句 "error sending request"，具体原因（DNS、证书、拒绝连接）在 source 链的最底层
@@ -573,6 +624,10 @@ pub(crate) mod fake {
         pub dirs: BTreeSet<String>,
         /// 路径（百分号编码的，同请求里的）→ 内容
         pub files: BTreeMap<String, Vec<u8>>,
+        /// 跳转：路径以前一个开头的，回 301，Location 是后一个加上路径剩下的部分（后一个可以是完整的地址）
+        pub redirects: Vec<(String, String)>,
+        /// 收到的请求：(方法, 路径, 带没带 Authorization)
+        pub log: Vec<(String, String, bool)>,
     }
 
     pub struct Server {
@@ -594,6 +649,11 @@ pub(crate) mod fake {
                 }
             });
             Self { url, state }
+        }
+
+        /// 协议、主机、端口（http://127.0.0.1:端口）
+        pub fn origin(&self) -> String {
+            self.url.trim_end_matches("/dav/").to_string()
         }
 
         /// 备份目录里的文件名
@@ -621,11 +681,10 @@ pub(crate) mod fake {
         let mut lines = head.lines();
         let mut first = lines.next().unwrap_or_default().split(' ');
         let (method, path) = (first.next().unwrap_or_default().to_string(), first.next().unwrap_or_default().to_string());
-        let len: usize = lines
-            .filter_map(|l| l.split_once(':'))
-            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-            .and_then(|(_, v)| v.trim().parse().ok())
-            .unwrap_or(0);
+        let headers: Vec<(&str, &str)> = lines.filter_map(|l| l.split_once(':')).collect();
+        let header = |name: &str| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim());
+        let len: usize = header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let auth = header("authorization").is_some();
         let mut body = buf[head_end..].to_vec();
         while body.len() < len {
             let Ok(n) = stream.read(&mut chunk) else { return };
@@ -635,6 +694,14 @@ pub(crate) mod fake {
             body.extend_from_slice(&chunk[..n]);
         }
         let mut files = state.lock().unwrap();
+        files.log.push((method.clone(), path.clone(), auth));
+        let redirect = files.redirects.iter().find_map(|(from, to)| path.strip_prefix(from.as_str()).map(|rest| format!("{to}{rest}")));
+        if let Some(location) = redirect {
+            drop(files);
+            let head = format!("HTTP/1.1 301 Moved Permanently\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(head.as_bytes());
+            return;
+        }
         let (status, content): (&str, Vec<u8>) = match method.as_str() {
             "PROPFIND" => {
                 let dir = files.dirs.contains(&path);
@@ -743,6 +810,43 @@ mod tests {
         );
         // 目录为空时直接放在服务地址下
         assert_eq!(dav("http://127.0.0.1:8080/", "").backup_dir().as_str(), "http://127.0.0.1:8080/");
+    }
+
+    /// http 的地址被服务器跳到 https、跳到别的主机时：不跟过去（reqwest 跟过去时去掉了 Authorization，服务器回 401，
+    /// 原来提示成「用户名或密码错误」），说清楚该把地址改成什么；账号密码不发给别的主机。同一个地方的跳转照常跟过去，带着账号密码
+    #[test]
+    fn redirects_to_https_or_elsewhere_are_explained() {
+        use tauri::async_runtime::block_on as run;
+        let server = fake::Server::start();
+        let dav = fake::client(&server, "TodoList");
+        let origin = server.origin();
+
+        // http 跳到同一主机的 https（端口也换了）：提示改成 https 的地址
+        server.state.lock().unwrap().redirects = vec![("/".into(), "https://127.0.0.1:8443/".into())];
+        let err = run(dav.check()).unwrap_err();
+        assert!(err.contains("要求用 https") && err.contains("改成 https://127.0.0.1:8443/dav/"), "{err}");
+        assert!(!err.contains("用户名或密码错误"), "{err}");
+        // 端口没换（https 的默认端口）
+        server.state.lock().unwrap().redirects = vec![("/".into(), "https://127.0.0.1/".into())];
+        assert!(run(dav.upload("a.zip", b"x".to_vec())).unwrap_err().contains("改成 https://127.0.0.1/dav/"));
+
+        // 跳到别的主机：不跟过去，那边收不到请求（账号密码不发过去）
+        let other = fake::Server::start();
+        server.state.lock().unwrap().redirects = vec![("/".into(), format!("{}/", other.origin()))];
+        let err = run(dav.check()).unwrap_err();
+        assert!(err.contains("别的地址") && err.contains(&other.origin()), "{err}");
+        assert!(other.state.lock().unwrap().log.is_empty());
+
+        // 同一个地方的跳转（/old/ → /dav/）：跟过去，带着账号密码
+        server.state.lock().unwrap().redirects = vec![("/old/".into(), "/dav/".into())];
+        server.state.lock().unwrap().log.clear();
+        let config = WebDavConfig { url: format!("{origin}/old/"), username: "u".into(), dir: "TodoList".into() };
+        let moved = WebDav::new(&config, "p").unwrap();
+        assert!(!run(moved.check()).unwrap());
+        let log = server.state.lock().unwrap().log.clone();
+        assert_eq!(log.len(), 4, "{log:?}");
+        assert!(log.iter().all(|(_, _, auth)| *auth), "{log:?}");
+        assert!(log.iter().any(|(m, p, _)| m == "PROPFIND" && p == "/dav/TodoList/"), "{log:?}");
     }
 
     #[test]
