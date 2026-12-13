@@ -884,10 +884,9 @@ pub fn run_auto(
     Ok(AutoLocal::Done(packed))
 }
 
-/// 把本地的备份上传到 WebDAV，然后远程目录里的数据备份只留最近 keep 份
+/// 把本地的备份上传到 WebDAV（边读边发，不整个读进内存），然后远程目录里的数据备份只留最近 keep 份
 pub async fn upload(dav: &WebDav, path: &Path, name: &str, keep: Option<usize>) -> Result<()> {
-    let data = fs::read(path).map_err(|e| format!("读取备份文件失败：{e}"))?;
-    dav.upload(name, data).await?;
+    dav.upload_file(name, path).await?;
     if let Some(keep) = keep {
         let list = backup::backups(dav.list().await?);
         for old in remote_to_prune(&list, keep, Local::now()) {

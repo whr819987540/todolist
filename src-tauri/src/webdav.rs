@@ -5,7 +5,7 @@
 
 use crate::store::{atomic_write, strip_bom};
 use percent_encoding::percent_decode_str;
-use reqwest::header::LOCATION;
+use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -255,14 +255,30 @@ impl WebDav {
         Ok(())
     }
 
+    /// 上传（设置备份，在内存里）
     pub async fn upload(&self, name: &str, data: Vec<u8>) -> Result<()> {
+        self.put(name, data.into(), None).await
+    }
+
+    /// 上传本地文件（待办数据的备份，可能很大）：边读边发，不整个读进内存。带上 Content-Length，不用分块传输
+    /// （有的 WebDAV 服务器不收分块传输的 PUT）
+    pub async fn upload_file(&self, name: &str, path: &Path) -> Result<()> {
+        let read_failed = |e: std::io::Error| format!("读取备份文件失败：{e}");
+        let file = fs::File::open(path).map_err(read_failed)?;
+        let len = file.metadata().map_err(read_failed)?.len();
+        self.put(name, reqwest::Body::from(tokio::fs::File::from_std(file)), Some(len)).await
+    }
+
+    async fn put(&self, name: &str, body: reqwest::Body, len: Option<u64>) -> Result<()> {
         self.ensure_dir().await?;
-        let rb = self
+        let mut rb = self
             .request(Method::PUT, child(&self.backup_dir(), name, false))
-            .header("Content-Type", "application/zip")
-            .timeout(TRANSFER_TIMEOUT)
-            .body(data);
-        expect_ok(self.send(rb).await?.status(), "上传")
+            .header(CONTENT_TYPE, "application/zip")
+            .timeout(TRANSFER_TIMEOUT);
+        if let Some(len) = len {
+            rb = rb.header(CONTENT_LENGTH, len);
+        }
+        expect_ok(self.send(rb.body(body)).await?.status(), "上传")
     }
 
     /// 备份目录里的文件（不含子目录）；目录还不存在时返回空列表
@@ -276,18 +292,22 @@ impl WebDav {
         parse_propfind(&String::from_utf8_lossy(&bytes))
     }
 
-    /// 下载（设置备份，放在内存里）
+    /// 下载（设置备份，放在内存里）。超过 MAX_DOWNLOAD_BYTES 的不是设置备份：服务器说了大小的先看，没说的边收边数，
+    /// 超了就停，不把整个文件收进内存
     pub async fn download(&self, name: &str) -> Result<Vec<u8>> {
-        let resp = self.get(name).await?;
+        let mut resp = self.get(name).await?;
         let too_big = || format!("文件超过 {} KB，不是本软件的设置备份", MAX_DOWNLOAD_BYTES / 1024);
         if resp.content_length().is_some_and(|n| n > MAX_DOWNLOAD_BYTES) {
             return Err(too_big());
         }
-        let bytes = resp.bytes().await.map_err(net_error)?;
-        if bytes.len() as u64 > MAX_DOWNLOAD_BYTES {
-            return Err(too_big());
+        let mut data = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(net_error)? {
+            if (data.len() + chunk.len()) as u64 > MAX_DOWNLOAD_BYTES {
+                return Err(too_big());
+            }
+            data.extend_from_slice(&chunk);
         }
-        Ok(bytes.to_vec())
+        Ok(data)
     }
 
     /// 下载到本地文件（待办数据的备份，可能很大，边收边写，不全放在内存里）
@@ -628,6 +648,13 @@ pub(crate) mod fake {
         pub redirects: Vec<(String, String)>,
         /// 收到的请求：(方法, 路径, 带没带 Authorization)
         pub log: Vec<(String, String, bool)>,
+        /// GET 的响应不带 Content-Length（发完就断开），看客户端边收边数
+        pub no_length: bool,
+        /// PUT 用了分块传输（Transfer-Encoding: chunked）的次数：这里只按 Content-Length 收
+        pub chunked_puts: usize,
+        /// GET 这个路径时回一个不带 Content-Length、有 64 MB 的响应，发完（或客户端断开、发不出去）后在 streamed 里记下发出了多少
+        pub endless: Option<String>,
+        pub streamed: Option<usize>,
     }
 
     pub struct Server {
@@ -693,8 +720,23 @@ pub(crate) mod fake {
             }
             body.extend_from_slice(&chunk[..n]);
         }
+        let chunked = header("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked"));
         let mut files = state.lock().unwrap();
         files.log.push((method.clone(), path.clone(), auth));
+        if method == "PUT" && chunked {
+            files.chunked_puts += 1;
+        }
+        if method == "GET" && files.endless.as_deref() == Some(path.as_str()) {
+            drop(files);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+            let chunk = [b'x'; 64 * 1024];
+            let mut sent = 0;
+            while sent < 64 * 1024 * 1024 && stream.write_all(&chunk).is_ok() {
+                sent += chunk.len();
+            }
+            state.lock().unwrap().streamed = Some(sent);
+            return;
+        }
         let redirect = files.redirects.iter().find_map(|(from, to)| path.strip_prefix(from.as_str()).map(|rest| format!("{to}{rest}")));
         if let Some(location) = redirect {
             drop(files);
@@ -742,8 +784,13 @@ pub(crate) mod fake {
             },
             _ => ("405 Method Not Allowed", Vec::new()),
         };
+        let no_length = files.no_length && method == "GET";
         drop(files);
-        let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", content.len());
+        let head = if no_length {
+            format!("HTTP/1.1 {status}\r\nConnection: close\r\n\r\n")
+        } else {
+            format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", content.len())
+        };
         let _ = stream.write_all(head.as_bytes());
         let _ = stream.write_all(&content);
     }
@@ -783,6 +830,47 @@ mod tests {
         run(dav.delete("TodoList-data-20261009-153012.zip")).unwrap();
         run(dav.delete("TodoList-data-20261009-153012.zip")).unwrap();
         assert_eq!(server.names("%E5%A4%87%E4%BB%BD/TodoList"), ["TodoList-settings-20261009-153012.zip"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 待办数据的备份边读文件边上传（带 Content-Length，不分块），设置备份下载时边收边数：服务器没说大小、
+    /// 又超过 1 MB 的收到超了就停
+    #[test]
+    fn uploads_files_and_limits_downloads_without_reading_everything() {
+        use tauri::async_runtime::block_on as run;
+        let server = fake::Server::start();
+        let dav = fake::client(&server, "TodoList");
+        let dir = std::env::temp_dir().join(format!("todolist-webdav-stream-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("big.zip");
+        let data: Vec<u8> = (0..3 * 1024 * 1024 + 7).map(|i| (i % 251) as u8).collect();
+        fs::write(&file, &data).unwrap();
+        run(dav.upload_file("TodoList-data-20261009-153012.zip", &file)).unwrap();
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.files["/dav/TodoList/TodoList-data-20261009-153012.zip"], data);
+        assert_eq!(state.chunked_puts, 0);
+        drop(state);
+        assert!(run(dav.upload_file("没有的.zip", &dir.join("没有的.zip"))).unwrap_err().contains("读取备份文件失败"));
+
+        // 设置备份：服务器不说大小时边收边数
+        server.state.lock().unwrap().no_length = true;
+        run(dav.upload("TodoList-settings-20261009-153012.zip", b"settings".to_vec())).unwrap();
+        assert_eq!(run(dav.download("TodoList-settings-20261009-153012.zip")).unwrap(), b"settings");
+        run(dav.upload("TodoList-settings-20261009-153013.zip", vec![b'x'; MAX_DOWNLOAD_BYTES as usize])).unwrap();
+        assert_eq!(run(dav.download("TodoList-settings-20261009-153013.zip")).unwrap().len(), MAX_DOWNLOAD_BYTES as usize);
+        let err = run(dav.download("TodoList-data-20261009-153012.zip")).unwrap_err();
+        assert!(err.contains("不是本软件的设置备份"), "{err}");
+        // 说了大小的先看大小
+        server.state.lock().unwrap().no_length = false;
+        assert!(run(dav.download("TodoList-data-20261009-153012.zip")).unwrap_err().contains("不是本软件的设置备份"));
+        // 不说大小、发个没完的：收到超了就断开，不等全收下来（服务器那边发不出去了）
+        server.state.lock().unwrap().endless = Some("/dav/TodoList/TodoList-settings-20261009-160000.zip".into());
+        assert!(run(dav.download("TodoList-settings-20261009-160000.zip")).unwrap_err().contains("不是本软件的设置备份"));
+        let streamed = (0..100).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            server.state.lock().unwrap().streamed
+        });
+        assert!(streamed.is_some_and(|n| n < 32 * 1024 * 1024), "服务器发出了 {streamed:?} 字节");
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -35,8 +35,11 @@ chrono = "0.4"
 trash = "5"
 # 识别用户拷进来的非 UTF-8 正文（GBK、UTF-16）
 encoding_rs = "0.8"
-# WebDAV 设置备份：HTTPS 用系统自带的 schannel（认 Windows 证书库），zip 只需 deflate，密码存 Windows 凭据管理器
-reqwest = { version = "0.13", default-features = false, features = ["native-tls", "system-proxy"] }
+# WebDAV 设置备份：HTTPS 用系统自带的 schannel（认 Windows 证书库），zip 只需 deflate，密码存 Windows 凭据管理器；
+# 上传待办数据的备份时边读文件边发（stream，请求体是 tokio 的 File），不整个读进内存。tauri-plugin-updater 本来就打开了
+# reqwest 的 stream，tokio 也是 Tauri 用的那个，都不多编新的依赖
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "system-proxy", "stream"] }
+tokio = { version = "1", features = ["fs"] }
 zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 keyring = { version = "3", features = ["windows-native"] }
 roxmltree = "0.21"

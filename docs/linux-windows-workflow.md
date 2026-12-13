@@ -48,7 +48,8 @@ serde_json = "1"
 chrono = "0.4"
 trash = "5"
 encoding_rs = "0.8"
-reqwest = { version = "0.13", default-features = false, features = ["native-tls", "system-proxy"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "system-proxy", "stream"] }
+tokio = { version = "1", features = ["fs"] }
 zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 keyring = { version = "3" }
 roxmltree = "0.21"
