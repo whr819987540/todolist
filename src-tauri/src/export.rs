@@ -796,7 +796,7 @@ pub fn markdown(md: &str, dir: &Path, key: &str) -> String {
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_GFM;
     let parsed: Vec<(Event, Range<usize>)> = Parser::new_ext(md, options).into_offset_iter().collect();
-    let events: Vec<Event> = TextMergeStream::new(highlights(md, parsed).into_iter()).collect();
+    let events: Vec<Event> = TextMergeStream::new(done_tasks(md, highlights(md, parsed)).into_iter()).collect();
     let html = with_footnotes(inline_pass(events, dir), key);
     sanitizer(dir.to_path_buf()).clean(&html).to_string()
 }
@@ -806,7 +806,7 @@ pub fn markdown(md: &str, dir: &Path, key: &str) -> String {
 /// 结尾的配同一层（同一段、同一个加粗、同一格……）里前面最近的、还没配上的开头。按源码里的位置看：转义了的 =（`\=`，
 /// 它的文字从 \ 后面起头）、字符引用（`&#61;`，文字和源码对不上）不算；行内代码是 Code 事件、不是文字，代码块和
 /// 图片的说明文字里的也不算。要在合并相邻的文字之前做，合并以后就看不出哪个 = 是转义来的
-fn highlights<'a>(md: &str, events: Vec<(Event<'a>, Range<usize>)>) -> Vec<Event<'a>> {
+fn highlights<'a>(md: &str, events: Vec<(Event<'a>, Range<usize>)>) -> Vec<(Event<'a>, Range<usize>)> {
     let src = md.as_bytes();
     let blank = |c: Option<char>| c.is_none_or(char::is_whitespace);
     // 每个文字事件里配上了的 ==：（在这段文字里的位置，是不是开头的）
@@ -859,29 +859,374 @@ fn highlights<'a>(md: &str, events: Vec<(Event<'a>, Range<usize>)>) -> Vec<Event
         }
     }
     let mut out = Vec::with_capacity(events.len());
-    for ((e, _), mut marks) in events.into_iter().zip(found) {
+    for ((e, r), mut marks) in events.into_iter().zip(found) {
         let Event::Text(text) = e else {
-            out.push(e);
+            out.push((e, r));
             continue;
         };
         if marks.is_empty() {
-            out.push(Event::Text(text));
+            out.push((Event::Text(text), r));
             continue;
         }
         marks.sort_unstable();
         let mut at = 0;
         for (j, opening) in marks {
             if j > at {
-                out.push(Event::Text(text[at..j].to_string().into()));
+                out.push((Event::Text(text[at..j].to_string().into()), 0..0));
             }
-            out.push(Event::InlineHtml(if opening { "<mark>" } else { "</mark>" }.into()));
+            out.push((Event::InlineHtml(if opening { "<mark>" } else { "</mark>" }.into()), 0..0));
             at = j + 2;
         }
         if at < text.len() {
-            out.push(Event::Text(text[at..].to_string().into()));
+            out.push((Event::Text(text[at..].to_string().into()), 0..0));
         }
     }
     out
+}
+
+/// 已完成的任务项（连同其与下一个任务项之间的连续内容）加上 `task-done` 样式，照编辑器的规则
+/// （src/editor/taskDone.ts，两边要一起改）：
+/// - 勾掉的任务项覆盖它自己的整个列表项（含缩进在里面的多段、子任务、子列表、代码块、引用等），以及紧接在它后面、
+///   同一容器内没有被空行隔断的后续块，直到下一个同级或更外层的任务项、未缩进的空行、同级标题 / 分隔线或容器结束
+/// - 列表里的项标成 `<li class="task-done">`（合法的 HTML5，不破坏 `<ul>`/`<ol>` 结构），列表外的后续块包一层
+///   `<div class="task-done">…</div>`
+fn done_tasks<'a>(md: &str, events: Vec<(Event<'a>, Range<usize>)>) -> Vec<Event<'a>> {
+    let mut match_end = vec![0usize; events.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for (i, (e, _)) in events.iter().enumerate() {
+        match e {
+            Event::Start(_) => stack.push(i),
+            Event::End(_) => {
+                if let Some(open) = stack.pop() {
+                    match_end[open] = i;
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut done_items: HashSet<usize> = HashSet::new();
+    let mut done_blocks: HashSet<usize> = HashSet::new();
+    walk_done_container(md, &events, &match_end, 0, events.len(), 0, &mut done_items, &mut done_blocks);
+
+    let mut out = Vec::with_capacity(events.len() + done_blocks.len() * 2);
+    let mut end_items: HashSet<usize> = HashSet::new();
+    let mut end_blocks: HashSet<usize> = HashSet::new();
+    for (i, (e, _)) in events.into_iter().enumerate() {
+        if done_blocks.contains(&i) {
+            out.push(Event::Html("<div class=\"task-done\">\n".into()));
+            end_blocks.insert(match_end[i]);
+        }
+        if done_items.contains(&i) {
+            out.push(Event::Html("<li class=\"task-done\">".into()));
+            end_items.insert(match_end[i]);
+            continue;
+        }
+        if end_items.contains(&i) {
+            out.push(Event::Html("</li>\n".into()));
+            continue;
+        }
+        out.push(e);
+        if end_blocks.contains(&i) {
+            out.push(Event::Html("</div>\n".into()));
+        }
+    }
+    out
+}
+
+/// 去掉行首最多 quote_depth 层引用标记 `>` 之后，byte_idx 所在的列（制表符按 4 格算，同 taskDone.ts）
+fn column_after_quotes(line: &str, byte_idx: usize, quote_depth: usize) -> usize {
+    let b = line.as_bytes();
+    let limit = byte_idx.min(b.len());
+    let mut i = 0;
+    for _ in 0..quote_depth {
+        while i < limit && matches!(b[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i < limit && b[i] == b'>' {
+            i += 1;
+            if i < limit && matches!(b[i], b' ' | b'\t') {
+                i += 1;
+            }
+        }
+    }
+    let mut col = 0;
+    for ch in line[i..limit].chars() {
+        col = if ch == '\t' { col + 4 - (col % 4) } else { col + 1 };
+    }
+    col
+}
+
+/// 这一行第一个非空白字符在当前引用层级里的缩进列
+fn line_indent_col(md: &str, pos: usize, quote_depth: usize) -> usize {
+    let p = pos.min(md.len());
+    let line_start = md[..p].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = md[p..].find('\n').map_or(md.len(), |i| p + i);
+    let line = md[line_start..line_end].trim_end_matches('\r');
+    let b = line.as_bytes();
+    let mut i = 0;
+    for _ in 0..quote_depth {
+        while i < b.len() && matches!(b[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i < b.len() && b[i] == b'>' {
+            i += 1;
+            if i < b.len() && matches!(b[i], b' ' | b'\t') {
+                i += 1;
+            }
+        }
+    }
+    let mut col = 0;
+    while i < b.len() && matches!(b[i], b' ' | b'\t') {
+        col = if b[i] == b'\t' { col + 4 - (col % 4) } else { col + 1 };
+        i += 1;
+    }
+    col
+}
+
+/// 在 quote_depth 层引用里，这一行是不是空行
+fn is_blank_in_quote(line: &str, quote_depth: usize) -> bool {
+    let b = line.as_bytes();
+    let mut i = 0;
+    for _ in 0..quote_depth {
+        while i < b.len() && matches!(b[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i < b.len() && b[i] == b'>' {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r') {
+        i += 1;
+    }
+    i == b.len()
+}
+
+/// 范围 range 里最后一个非空行的行尾字节位置（不含换行符；至少是首行）
+fn last_content_line_end(md: &str, range: &Range<usize>, quote_depth: usize) -> usize {
+    let start = range.start.min(md.len());
+    let first_start = md[..start].rfind('\n').map_or(0, |i| i + 1);
+    let mut end = range.end.min(md.len());
+    while end > start && matches!(md.as_bytes()[end - 1], b'\n' | b'\r') {
+        end -= 1;
+    }
+    let mut cur_start = md[..end].rfind('\n').map_or(0, |i| i + 1);
+    let mut cur_end = md[end..].find('\n').map_or(md.len(), |i| end + i);
+    while cur_start > first_start && is_blank_in_quote(&md[cur_start..cur_end], quote_depth) {
+        let prev = cur_start - 1;
+        cur_end = prev;
+        cur_start = md[..prev].rfind('\n').map_or(0, |i| i + 1);
+    }
+    while cur_end > cur_start && md.as_bytes()[cur_end - 1] == b'\r' {
+        cur_end -= 1;
+    }
+    cur_end
+}
+
+/// prev_line_end 所在行和 next_start 所在行之间是不是隔着空行
+fn has_blank_between(md: &str, prev_line_end: usize, next_start: usize, quote_depth: usize) -> bool {
+    let next = next_start.min(md.len());
+    let next_line_start = md[..next].rfind('\n').map_or(0, |i| i + 1);
+    let mut pos = prev_line_end.min(md.len());
+    if md.as_bytes().get(pos) == Some(&b'\r') {
+        pos += 1;
+    }
+    if md.as_bytes().get(pos) == Some(&b'\n') {
+        pos += 1;
+    }
+    while pos < next_line_start {
+        let nl = md[pos..].find('\n').map_or(md.len(), |i| pos + i);
+        if is_blank_in_quote(&md[pos..nl], quote_depth) {
+            return true;
+        }
+        pos = (nl + 1).min(md.len());
+    }
+    false
+}
+
+struct TaskItemInfo {
+    checked: bool,
+    /// 列表符号在当前引用层级里的缩进列
+    mark_col: usize,
+    /// 列表项正文（任务框）开始的列
+    content_col: usize,
+    /// pulldown-cmark 对 `- [x] \n` 这种首行只有任务框的项会提前结束 Item
+    early_closed: bool,
+}
+
+/// Start(Tag::Item)（在 idx..=end）是不是任务项
+fn task_item_info(
+    md: &str,
+    events: &[(Event<'_>, Range<usize>)],
+    idx: usize,
+    end: usize,
+    quote_depth: usize,
+) -> Option<TaskItemInfo> {
+    let (checked, marker_start, early_closed) = if idx + 1 < end {
+        match &events[idx + 1] {
+            (Event::TaskListMarker(c), r) => (*c, r.start, idx + 2 == end),
+            (Event::Start(Tag::Paragraph), _) if idx + 2 < end => match &events[idx + 2] {
+                (Event::TaskListMarker(c), r) => (*c, r.start, false),
+                _ => return None,
+            },
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    let line_start = md[..marker_start.min(md.len())].rfind('\n').map_or(0, |i| i + 1);
+    let prefix = &md[line_start..marker_start.min(md.len())];
+    let b = prefix.as_bytes();
+    let mut p = b.len();
+    while p > 0 && matches!(b[p - 1], b' ' | b'\t') {
+        p -= 1;
+    }
+    if p > 0 && matches!(b[p - 1], b'-' | b'*' | b'+') {
+        p -= 1;
+    } else if p > 0 && matches!(b[p - 1], b'.' | b')') {
+        p -= 1;
+        while p > 0 && b[p - 1].is_ascii_digit() {
+            p -= 1;
+        }
+    }
+    let mark_col = column_after_quotes(prefix, p, quote_depth);
+    let content_col = column_after_quotes(prefix, b.len(), quote_depth);
+    Some(TaskItemInfo { checked, mark_col, content_col, early_closed })
+}
+
+struct ActiveDone {
+    last_line_end: usize,
+    mark_col: usize,
+    content_col: usize,
+    /// 首行只有 `- [x] ` 被 pulldown-cmark 提前关掉 Item 时，后面的缩进块（即便隔着空行）仍属于这一项
+    in_early_item: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_done_container(
+    md: &str,
+    events: &[(Event<'_>, Range<usize>)],
+    match_end: &[usize],
+    start: usize,
+    end: usize,
+    quote_depth: usize,
+    done_items: &mut HashSet<usize>,
+    done_blocks: &mut HashSet<usize>,
+) {
+    // 收集容器里平级排列的块：列表展平成它的各条 Item（同 taskDone.ts 的 containerBlocks）
+    let mut blocks: Vec<(usize, usize)> = Vec::new();
+    let mut i = start;
+    while i < end {
+        match &events[i].0 {
+            Event::Start(Tag::List(_)) => {
+                let list_end = match_end[i];
+                let mut j = i + 1;
+                while j < list_end {
+                    if matches!(events[j].0, Event::Start(Tag::Item)) {
+                        let item_end = match_end[j];
+                        blocks.push((j, item_end));
+                        j = item_end + 1;
+                    } else {
+                        j += 1;
+                    }
+                }
+                i = list_end + 1;
+            }
+            Event::Start(_) => {
+                let block_end = match_end[i];
+                blocks.push((i, block_end));
+                i = block_end + 1;
+            }
+            Event::Rule => {
+                blocks.push((i, i));
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let mut active: Option<ActiveDone> = None;
+    for (b_start, b_end) in blocks {
+        let range = &events[b_start].1;
+        let blank = active.as_ref().is_some_and(|a| has_blank_between(md, a.last_line_end, range.start, quote_depth));
+        if blank {
+            let indented_in_early = active.as_ref().is_some_and(|a| {
+                a.in_early_item
+                    && !matches!(events[b_start].0, Event::Start(Tag::FootnoteDefinition(_)) | Event::Rule)
+                    && line_indent_col(md, range.start, quote_depth) >= a.content_col
+            });
+            if !indented_in_early {
+                active = None;
+            }
+        }
+
+        match &events[b_start].0 {
+            Event::Start(Tag::Item) => {
+                if let Some(info) = task_item_info(md, events, b_start, b_end, quote_depth) {
+                    if let Some(a) = &mut active {
+                        if info.mark_col > a.mark_col {
+                            done_items.insert(b_start);
+                            a.last_line_end = a.last_line_end.max(last_content_line_end(md, range, quote_depth));
+                            a.in_early_item = false;
+                            continue;
+                        }
+                        active = None;
+                    }
+                    if info.checked {
+                        done_items.insert(b_start);
+                        active = Some(ActiveDone {
+                            last_line_end: last_content_line_end(md, range, quote_depth),
+                            mark_col: info.mark_col,
+                            content_col: info.content_col,
+                            in_early_item: info.early_closed,
+                        });
+                    } else {
+                        walk_done_container(md, events, match_end, b_start + 1, b_end, quote_depth, done_items, done_blocks);
+                    }
+                } else if let Some(a) = &mut active {
+                    done_items.insert(b_start);
+                    a.last_line_end = a.last_line_end.max(last_content_line_end(md, range, quote_depth));
+                    if line_indent_col(md, range.start, quote_depth) < a.content_col {
+                        a.in_early_item = false;
+                    }
+                } else {
+                    walk_done_container(md, events, match_end, b_start + 1, b_end, quote_depth, done_items, done_blocks);
+                }
+            }
+            Event::Start(Tag::Heading { .. }) | Event::Rule => {
+                // 缩进在首行只有 `- [x] ` 的项里的标题也算该项内容；同级未缩进的标题 / 分隔线结束上一条
+                if let Some(a) = &mut active {
+                    if a.in_early_item
+                        && matches!(events[b_start].0, Event::Start(Tag::Heading { .. }))
+                        && line_indent_col(md, range.start, quote_depth) >= a.content_col
+                    {
+                        done_blocks.insert(b_start);
+                        a.last_line_end = a.last_line_end.max(last_content_line_end(md, range, quote_depth));
+                        continue;
+                    }
+                }
+                active = None;
+            }
+            Event::Start(Tag::FootnoteDefinition(_)) => {
+                active = None;
+            }
+            Event::Start(_) => {
+                if let Some(a) = &mut active {
+                    done_blocks.insert(b_start);
+                    a.last_line_end = a.last_line_end.max(last_content_line_end(md, range, quote_depth));
+                    if !matches!(events[b_start].0, Event::Start(Tag::Paragraph))
+                        && line_indent_col(md, range.start, quote_depth) < a.content_col
+                    {
+                        a.in_early_item = false;
+                    }
+                } else if matches!(events[b_start].0, Event::Start(Tag::BlockQuote(_))) {
+                    walk_done_container(md, events, match_end, b_start + 1, b_end, quote_depth + 1, done_items, done_blocks);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// 图片换成嵌进去的 &lt;img&gt;（或占位），正文里的网址、邮箱变成链接（代码块、链接里的不算）
@@ -1184,7 +1529,8 @@ fn sanitizer(dir: PathBuf) -> ammonia::Builder<'static> {
         .id_prefix(Some(ID_PREFIX))
         .add_allowed_classes("sup", &["fn-ref"])
         .add_allowed_classes("a", &["fn-back"])
-        .add_allowed_classes("div", &["footnotes"])
+        .add_allowed_classes("div", &["footnotes", "task-done"])
+        .add_allowed_classes("li", &["task-done"])
         .add_allowed_classes("span", &["img-missing"])
         .add_allowed_classes("blockquote", &ALERT_CLASSES)
         // 嵌进去的图片；别处的 data: 由下面的 filter_attribute 去掉
@@ -1407,8 +1753,12 @@ h4.todo-title, h5.todo-title, h6.todo-title { font-size: 18px; }
 .md p, .md ul, .md ol, .md blockquote, .md table, .md pre, .md details { margin: 0 0 1em; }
 .md ul, .md ol { padding-left: 2em; }
 .md li > ul, .md li > ol { margin-bottom: 0; }
-.md li:has(> input[type="checkbox"]) { list-style: none; }
-.md li > input[type="checkbox"] { margin: 0 0.45em 0 -1.4em; vertical-align: -0.1em; }
+.md li:has(> input[type="checkbox"]), .md li:has(> p > input[type="checkbox"]) { list-style: none; }
+.md li > input[type="checkbox"], .md li > p > input[type="checkbox"] { margin: 0 0.45em 0 -1.4em; vertical-align: -0.1em; }
+.md .task-done, .md .task-done th, .md .task-done td, .md .task-done pre, .md .task-done code, .md .task-done a { color: #8f959e; text-decoration: line-through; }
+.md .task-done a:hover { text-decoration: underline line-through; }
+.md .task-done blockquote { color: #8f959e; }
+.md .task-done img { opacity: 0.55; }
 .md mark { color: inherit; background: #fff3a3; border-radius: 2px; }
 .md code { padding: 0.1em 0.35em; font-family: "Cascadia Mono", Consolas, "Courier New", "Microsoft YaHei", monospace; font-size: 0.9em; background: #f2f3f5; border-radius: 3px; }
 .md pre { padding: 12px 16px; background: #f6f7f9; border: 1px solid #e5e6eb; border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -1608,6 +1958,117 @@ mod tests {
         // 正文里写的输入框也只能是只读的勾选框
         let raw = md("<input type=\"text\" value=\"x\">");
         assert!(raw.contains("type=\"checkbox\"") && raw.contains("disabled") && !raw.contains("value"), "{raw}");
+    }
+
+    #[test]
+    fn done_tasks_strike_through_until_next_task_or_break() {
+        // pulldown-cmark 在 <input> 后带换行，ammonia 会重排属性顺序，只看 <input...> 和文字之间的结构
+        let norm = |s: &str| {
+            let mut out = String::with_capacity(s.len());
+            let mut rest = s;
+            while let Some(i) = rest.find("<input") {
+                out.push_str(&rest[..i]);
+                let end = rest[i..].find('>').unwrap() + i;
+                let tag = &rest[i..=end];
+                out.push_str(if tag.contains("checked") { "[x]" } else { "[ ]" });
+                rest = rest[end + 1..].trim_start_matches('\n');
+            }
+            out.push_str(rest);
+            out
+        };
+
+        // 基本：勾掉的标成 task-done，未勾掉的不标
+        let basic = norm(&md("- [ ] 没做\n- [x] 做完了\n- [X] 大写也算\n- [ ] 下一条\n"));
+        assert!(basic.contains("<li>[ ]没做</li>"), "{basic}");
+        assert!(basic.contains("<li class=\"task-done\">[x]做完了</li>"), "{basic}");
+        assert!(basic.contains("<li class=\"task-done\">[x]大写也算</li>"), "{basic}");
+        assert!(basic.contains("<li>[ ]下一条</li>"), "{basic}");
+
+        // 换行后跟多行正文和没缩进的有序列表：与下一个任务项之间的所有内容都加上 task-done
+        let sample = concat!(
+            "- [ ] \n第一条未完成\n",
+            "- [x] \n/path/to/log.jsonl\n存在的问题：\n",
+            "1. 如果云端只有一个写线程\n",
+            "2. 目前的模拟也不够真实\n分析回复中的分析与解法是否正确、可行\n",
+            "- [ ] \n下一条未完成\n",
+        );
+        let html = norm(&md(sample));
+        assert!(!html.contains("task-done\">\n<p>第一条未完成"), "{html}");
+        assert!(html.contains("<div class=\"task-done\">\n<p>/path/to/log.jsonl\n存在的问题：</p>\n</div>"), "{html}");
+        assert!(html.contains("<li class=\"task-done\">如果云端只有一个写线程</li>"), "{html}");
+        assert!(html.contains("<li class=\"task-done\">目前的模拟也不够真实\n分析回复中的分析与解法是否正确、可行</li>"), "{html}");
+        assert!(html.contains("<p>下一条未完成</p>") && !html.contains("<div class=\"task-done\">\n<p>下一条未完成"), "{html}");
+
+        // 无序列表、引用、代码块（含内部空行）、表格夹在中间也一样
+        let bullets = norm(&md("- [x] 任务\n- 子点 1\n- 子点 2\n- [ ] 下一条\n"));
+        assert!(bullets.contains("<li class=\"task-done\">子点 1</li>") && bullets.contains("<li class=\"task-done\">子点 2</li>"), "{bullets}");
+        assert!(bullets.contains("<li>[ ]下一条</li>"), "{bullets}");
+
+        let blocks = norm(&md("- [x] 任务\n> 引用\n```js\nfoo();\n\nbar();\n```\n| a | b |\n| --- | --- |\n| 1 | 2 |\n- [ ] 下一条\n"));
+        assert!(blocks.contains("<div class=\"task-done\">\n<blockquote>"), "{blocks}");
+        assert!(blocks.contains("<div class=\"task-done\">\n<pre><code"), "{blocks}");
+        assert!(blocks.contains("<div class=\"task-done\">\n<table>"), "{blocks}");
+        assert!(blocks.contains("<li>[ ]下一条</li>"), "{blocks}");
+
+        // 最后一条也是已完成的：一直到文末
+        let tail = norm(&md("- [ ] 一\n- [x] 二\n说明\n1. 甲\n2. 乙\n"));
+        assert!(tail.contains("<li class=\"task-done\">甲</li>") && tail.contains("<li class=\"task-done\">乙</li>"), "{tail}");
+
+        // 空行即打断；空行后缩进在项里的照常包含
+        let blank_break = norm(&md("- [x] 任务\n\n普通段落\n- [ ] 下一组\n"));
+        assert!(blank_break.contains("<li class=\"task-done\">") && !blank_break.contains("<div class=\"task-done\">\n<p>普通段落"), "{blank_break}");
+        let loose_ordered = norm(&md("- [x] 任务\n1. 问题一\n\n2. 问题二\n- [ ] 下一条\n"));
+        assert!(loose_ordered.contains("<li class=\"task-done\">\n<p>问题一</p>"), "{loose_ordered}");
+        assert!(loose_ordered.contains("<li>\n<p>问题二</p>\n</li>"), "{loose_ordered}");
+
+        let indented_para = norm(&md("- [x] 任务\n\n  缩进的第二段\n\n没缩进的段落\n- [ ] 下一条\n"));
+        assert!(indented_para.contains("<li class=\"task-done\">\n<p>[x]任务</p>\n<p>缩进的第二段</p>\n</li>"), "{indented_para}");
+        assert!(!indented_para.contains("<div class=\"task-done\">\n<p>没缩进的段落"), "{indented_para}");
+
+        let early_indented = norm(&md("- [x] \n第一行\n\n  缩进的第二段\n\n没缩进的段落\n- [ ] 下一条\n"));
+        assert!(early_indented.contains("<div class=\"task-done\">\n<p>第一行</p>\n</div>"), "{early_indented}");
+        assert!(early_indented.contains("<div class=\"task-done\">\n<p>缩进的第二段</p>\n</div>"), "{early_indented}");
+        assert!(!early_indented.contains("<div class=\"task-done\">\n<p>没缩进的段落"), "{early_indented}");
+
+        // 同级标题和分隔线结束上一条；缩进在项里的标题照常包含
+        let heading_break = norm(&md("- [x] 任务\n## 下一节\n- [ ] 下一条\n"));
+        assert!(!heading_break.contains("<div class=\"task-done\">\n<h2>"), "{heading_break}");
+        let hr_break = norm(&md("- [x] 任务\n---\n- [ ] 下一条\n"));
+        assert!(hr_break.contains("<hr>") && !hr_break.contains("<div class=\"task-done\">\n<hr"), "{hr_break}");
+        let indented_heading = norm(&md("- [x] 任务\n  ## 缩进小标题\n- [ ] 下一条\n"));
+        assert!(indented_heading.contains("<li class=\"task-done\">") && indented_heading.contains("<h2>缩进小标题</h2>"), "{indented_heading}");
+
+        // 父任务勾掉时，缩进的子任务随父任务一起划掉；未完成父任务 / 普通父项下的已完成子任务不波及下一个父项
+        let nested = norm(&md("- [x] 父任务\n  - [ ] 子任务 1\n  - [x] 子任务 2\n- [ ] 下一个父任务\n"));
+        let after_parent = nested.split("下一个父任务").next().unwrap();
+        assert!(after_parent.starts_with("<ul>\n<li class=\"task-done\">"), "{nested}");
+        assert!(nested.contains("<li>[ ]下一个父任务</li>"), "{nested}");
+
+        let deep_sub = norm(&md("- [x] 父任务\n1. 说明\n  - [ ] 深一层子任务\n- [ ] 下一个父任务\n"));
+        assert!(deep_sub.contains("<li class=\"task-done\">[ ]深一层子任务</li>"), "{deep_sub}");
+        assert!(deep_sub.contains("<li>[ ]下一个父任务</li>"), "{deep_sub}");
+
+        let child_only = norm(&md("- [ ] 父任务\n  - [x] 子任务 1\n  1. 说明\n  - [ ] 子任务 2\n- [ ] 下一个父任务\n"));
+        assert!(child_only.starts_with("<ul>\n<li>[ ]父任务"), "{child_only}");
+        assert!(child_only.contains("<li class=\"task-done\">[x]子任务 1</li>"), "{child_only}");
+        assert!(child_only.contains("<li class=\"task-done\">说明</li>"), "{child_only}");
+        assert!(child_only.contains("<li>[ ]子任务 2</li>"), "{child_only}");
+
+        let plain_parent = norm(&md("- 普通父项\n  - [x] 子任务 1\n- 下一个父项\n"));
+        assert!(plain_parent.contains("<li class=\"task-done\">[x]子任务 1</li>"), "{plain_parent}");
+        assert!(plain_parent.contains("<li>下一个父项</li>"), "{plain_parent}");
+
+        // 引用里的任务列表
+        let quoted = norm(&md("> - [x] 甲\n> 1. 一\n> 2. 二\n> - [ ] 乙\n"));
+        assert!(quoted.contains("<li class=\"task-done\">一</li>") && quoted.contains("<li class=\"task-done\">二</li>"), "{quoted}");
+        assert!(quoted.contains("<li>[ ]乙</li>"), "{quoted}");
+        let quoted_blank = norm(&md("> - [x] 甲\n>\n> 没缩进\n> - [ ] 乙\n"));
+        assert!(!quoted_blank.contains("<div class=\"task-done\">\n<p>没缩进"), "{quoted_blank}");
+
+        // Windows 的 CRLF 换行同样正常判断空行
+        let crlf = norm(&md("- [x] 甲\r\n1. 一\r\n\r\n普通段落\r\n- [ ] 乙\r\n"));
+        assert!(crlf.contains("<li class=\"task-done\">一</li>"), "{crlf}");
+        assert!(!crlf.contains("<div class=\"task-done\">\n<p>普通段落"), "{crlf}");
     }
 
     #[test]

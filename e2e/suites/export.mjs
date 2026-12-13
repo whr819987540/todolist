@@ -42,6 +42,9 @@ export default async function (t) {
       "| 苹果 | 3 |",
       "",
       "- [x] 买好了",
+      "补充说明",
+      "1. 红富士",
+      "2. 青苹果",
       "- [ ] 还没买",
       "",
       "![截图](.assets/图文/截图.png)",
@@ -173,8 +176,14 @@ export default async function (t) {
     { colors, meta: html.split('<div class="todo-meta">')[1]?.split("</div>")[0] },
   );
   check(
-    "正文渲染成表格（带对齐）和只读的任务框",
-    html.includes("<table>") && html.includes("text-align:right") && /<input[^>]*checked[^>]*disabled|<input[^>]*disabled[^>]*checked/.test(html),
+    "正文渲染成表格（带对齐）和只读的任务框，已完成的任务项连同其间连续内容带 task-done 样式",
+    html.includes("<table>") &&
+      html.includes("text-align:right") &&
+      /<input[^>]*checked[^>]*disabled|<input[^>]*disabled[^>]*checked/.test(html) &&
+      /<li class="task-done"><input[^>]*checked[^>]*>\s*买好了/.test(html) &&
+      html.includes('<li class="task-done">红富士</li>') &&
+      html.includes('<li class="task-done">青苹果</li>') &&
+      /<li><input[^>]*>\s*还没买<\/li>/.test(html),
     html.slice(0, 4000),
   );
   check("相对路径的图片嵌成 data URI", html.includes(`src="data:image/png;base64,${PNG.toString("base64")}"`), html.length);
