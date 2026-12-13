@@ -3247,18 +3247,47 @@ fn rename_dir(dir: &Path, parent: &Path, old: &str, new: &str, what: &str) -> Re
     Ok(())
 }
 
-/// 先写临时文件再替换，避免写到一半崩溃留下残缺文件；
-/// 目标被其他程序以不允许替换的方式打开时退回直接覆盖写。写好后记下是软件自己写的（临时文件监听时本来就不算）
+/// 先写临时文件、落盘（sync_all）后再改名替换：任何时候断电、蓝屏，path 要么是原来的、要么是新的，
+/// 不会只写了一半，也不会成了空文件或全是 0（不落盘就改名的话，改名可能先于内容到盘上）。
+/// 改名遇到一会儿就好的失败（杀毒软件、网盘、索引服务刚好开着它）时稍等再试几次（retrying）；只读的文件等也没用，不等。
+/// 还不行时退回直接改写 path：目标被其他程序以允许写、但不允许替换（没给 FILE_SHARE_DELETE）的方式一直开着时
+/// （有的编辑器、同步、备份软件会这样），只有这样才存得上，不然要等那个程序关掉。直接改写不先清空文件：写完新内容再截掉
+/// 后面多出来的、落盘，中途出事时文件不会是空的（但可能新旧混在一起）。写好后记下是软件自己写的（临时文件监听时本来就不算）
 pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
+    replace_file(path, data, |from, to| fs::rename(from, to))
+}
+
+/// atomic_write 的实现，rename 是改名用的函数（单元测试里换成会失败的，Linux 上做不出改名失败、直接写却能成的情况）
+fn replace_file(path: &Path, data: &[u8], mut rename: impl FnMut(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = path.with_file_name(format!(".{name}.tmp"));
-    fs::write(&tmp, data)?;
-    if fs::rename(&tmp, path).is_err() {
+    if let Err(e) = write_synced(&tmp, data) {
         let _ = fs::remove_file(&tmp);
-        fs::write(path, data)?;
+        return Err(e);
+    }
+    let read_only = fs::metadata(path).is_ok_and(|m| m.permissions().readonly());
+    let replaced = if read_only { rename(&tmp, path) } else { retrying(|| rename(&tmp, path)) };
+    if replaced.is_err() {
+        let _ = fs::remove_file(&tmp);
+        overwrite_in_place(path, data)?;
     }
     note_own(path);
     Ok(())
+}
+
+/// 新建（已有的清空）文件 path，写进 data 并落盘
+fn write_synced(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    file.write_all(data)?;
+    file.sync_all()
+}
+
+/// 直接改写文件 path（不在时新建）：不先清空，写进 data、截掉后面多出来的，再落盘
+fn overwrite_in_place(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
+    file.write_all(data)?;
+    file.set_len(data.len() as u64)?;
+    file.sync_all()
 }
 
 // ---------------------------------------------------------------------------
@@ -6544,5 +6573,75 @@ mod tests {
         let from_copy = TodoRef { id: copy.id.clone(), ..from };
         let again = s.create_todo_creating_project("收件箱", "快速记录", "y", &format!("![]({copied})"), Some(&from_copy)).unwrap();
         assert_eq!(fs::read(there.join(asset_link(&again.id, &a.name))).unwrap(), PNG);
+    }
+
+    #[test]
+    fn atomic_write_replaces_the_whole_file_and_leaves_no_temp_file() {
+        let tmp = TempRoot::new("atomic");
+        let path = tmp.0.join("a.json");
+        atomic_write(&path, "原来的内容，比新的长".as_bytes()).unwrap();
+        atomic_write(&path, "新的".as_bytes()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "新的");
+        assert!(!tmp.0.join(".a.json.tmp").exists());
+        // 临时文件写不了（那里是个文件夹）：报错，原来的文件不动，不退回直接改写
+        fs::create_dir(tmp.0.join(".a.json.tmp")).unwrap();
+        assert!(atomic_write(&path, "第三版".as_bytes()).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "新的");
+    }
+
+    #[test]
+    fn atomic_write_retries_the_rename_before_overwriting_in_place() {
+        let tmp = TempRoot::new("atomic-retry");
+        let path = tmp.0.join("a.md");
+        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+        // 改名一会儿就好的失败（被杀毒软件、网盘短暂地开着）：稍等再试，换上新的，不直接改写
+        fs::write(&path, "原来的内容比新的长很多很多").unwrap();
+        let mut tries = 0;
+        replace_file(&path, "新的".as_bytes(), |from, to| {
+            tries += 1;
+            if tries < 3 { Err(denied()) } else { fs::rename(from, to) }
+        })
+        .unwrap();
+        assert_eq!(tries, 3);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "新的");
+        assert!(!tmp.0.join(".a.md.tmp").exists());
+
+        // 一直换不上（别的程序开着它、不让替换，但让写）：试几次后直接改写，原来多出来的截掉，临时文件删掉
+        fs::write(&path, "原来的内容比新的长很多很多").unwrap();
+        let mut tries = 0;
+        replace_file(&path, "又新的".as_bytes(), |_, _| {
+            tries += 1;
+            Err(denied())
+        })
+        .unwrap();
+        assert!(tries > 1, "{tries}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "又新的");
+        assert!(!tmp.0.join(".a.md.tmp").exists());
+
+        // 不是一会儿就好的失败：不等
+        let mut tries = 0;
+        replace_file(&path, "再新的".as_bytes(), |_, _| {
+            tries += 1;
+            Err(io::Error::other("坏了"))
+        })
+        .unwrap();
+        assert_eq!((tries, fs::read_to_string(&path).unwrap().as_str()), (1, "再新的"));
+
+        // 只读的文件：等也没用，不等；直接改写也写不进去，报错，文件不动
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&path, perms.clone()).unwrap();
+        let mut tries = 0;
+        let r = replace_file(&path, "只读".as_bytes(), |_, _| {
+            tries += 1;
+            Err(denied())
+        });
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(&path, perms).unwrap();
+        assert_eq!(tries, 1);
+        assert!(r.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "再新的");
+        assert!(!tmp.0.join(".a.md.tmp").exists());
     }
 }
