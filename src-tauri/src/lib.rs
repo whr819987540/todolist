@@ -2459,7 +2459,11 @@ pub fn run() {
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_secs(3));
                 sweep_temp_htmls();
-                let _ = handle.state::<Store>().purge_expired(RECYCLE_KEEP_DAYS);
+                // 移不走的（有文件被占用等）原样留着、不记下移走的时间，下次启动再试
+                match handle.state::<Store>().purge_expired(RECYCLE_KEEP_DAYS) {
+                    Ok(r) => r.errors.iter().for_each(|e| eprintln!("回收站里放满 30 天的没能移到系统回收站：{e}")),
+                    Err(e) => eprintln!("回收站里放满 30 天的没能移到系统回收站：{e}"),
+                }
                 quick_window(&handle);
             });
             // 主窗口一开始是隐藏的（tauri.conf.json 里 visible: false）：开机自启、设置了只在托盘里时不显示

@@ -420,6 +420,8 @@ pub struct PurgeResult {
     pub moved: usize,
     /// 里面的路径太长、系统回收站放不下，留在软件的回收站里的
     pub too_long: usize,
+    /// 移不走（有文件被别的程序占用等）、留在软件的回收站里的，每项一条原因（带着标题）
+    pub errors: Vec<String>,
 }
 
 /// 回收站里的一项彻底删除得怎么样
@@ -1795,16 +1797,20 @@ impl Store {
     }
 
     /// 彻底删除：从软件的回收站移到系统回收站，返回移走了几项、几项路径太长留在了软件的回收站里
+    /// 一项移不走（有文件被别的程序占用等）时接着处理别的，原因记在 errors 里，那一项原样留在软件的回收站里
     pub fn purge(&self, ids: &[String]) -> Result<PurgeResult> {
         let _g = self.guard();
-        let mut r = PurgeResult::default();
         for id in ids {
             check_component(id, "回收站里的项")?;
+        }
+        let mut r = PurgeResult::default();
+        for id in ids {
             let dir = self.recycle_root().join(id);
-            match self.purge_dir(&dir)? {
-                Purged::Moved => r.moved += 1,
-                Purged::TooLong => r.too_long += 1,
-                Purged::Gone => {}
+            match self.purge_dir(&dir) {
+                Ok(Purged::Moved) => r.moved += 1,
+                Ok(Purged::TooLong) => r.too_long += 1,
+                Ok(Purged::Gone) => {}
+                Err(e) => r.errors.push(e),
             }
         }
         Ok(r)
@@ -1836,7 +1842,8 @@ impl Store {
     /// 把回收站里的一项连同说明整个移到系统回收站：从系统回收站还原时回到软件的回收站，还能从那里恢复到原来的位置。
     /// 先把目录改成看得懂的名字（标题或名称加上 id），在系统回收站里认得出是什么。
     /// 系统回收站（资源管理器）处理不了超过 MAX_PATH 的路径（会失败，也可能不放进回收站直接删掉）：里面最长的路径超过时
-    /// 不交给它，留在软件的回收站里（返回 TooLong），还能恢复；改名后会超过时把标题截短，再不行只用 id
+    /// 不交给它，留在软件的回收站里（返回 TooLong），还能恢复；改名后会超过时把标题截短，再不行只用 id。
+    /// 移不走时改回原来的名字和说明（不记下移走的时间，放满 30 天的下次启动再试），返回带着标题的原因
     fn purge_dir(&self, dir: &Path) -> Result<Purged> {
         let Some(mut f) = read_recycle_file(dir) else {
             return Ok(Purged::Gone);
@@ -1848,9 +1855,12 @@ impl Store {
         }
         let parent_len = dir.parent().map_or(0, path_len);
         let name_room = MAX_PATH_CHARS - deepest - parent_len - 1;
+        let entry = dir.join(ENTRY_FILE);
+        let original = fs::read(&entry).ok();
+        // 移走的时间跟着进系统回收站：从那里还原回来后从这时算起，不会因为删除得早又马上被移走
         f.purged_at = Some(now_ms());
         if let Ok(json) = serde_json::to_vec_pretty(&f) {
-            let _ = fs::write(dir.join(ENTRY_FILE), json);
+            let _ = fs::write(&entry, json);
         }
         let id = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let readable = dir.with_file_name(readable_entry_name(&f, &id, name_room));
@@ -1859,7 +1869,15 @@ impl Store {
         } else {
             dir.to_path_buf()
         };
-        self.move_to_trash(&target)?;
+        if let Err(e) = self.move_to_trash(&target) {
+            // 改不回原来的名字时这一项在回收站里换了个 id，照样列得出来、能恢复
+            let now = if target == dir || fs::rename(&target, dir).is_ok() { dir } else { target.as_path() };
+            if let Some(bytes) = original {
+                let _ = fs::write(now.join(ENTRY_FILE), bytes);
+            }
+            let label: String = entry_label(&f).chars().take(20).collect();
+            return Err(format!("「{label}」{e}"));
+        }
         Ok(Purged::Moved)
     }
 
@@ -2083,17 +2101,21 @@ fn read_recycle_file(dir: &Path) -> Option<RecycleFile> {
     dir.join(&f.name).exists().then_some(f)
 }
 
-/// 回收站里一项移到系统回收站时用的目录名：待办的标题（没有时用正文开头）、项目名或工作区名，加上 id（保证不重名）。
-/// 不能用在文件名里的字符换成 _，太长的截短；整个名字不超过 max_len 个字符（不然里面的路径太长），放不下时标题再截短，
-/// 一个字都放不下就只用 id
-fn readable_entry_name(f: &RecycleFile, id: &str, max_len: usize) -> String {
-    let label = match &f.todo {
+/// 回收站里一项叫什么：待办的标题（没有时用正文开头），项目名或工作区名
+fn entry_label(f: &RecycleFile) -> String {
+    match &f.todo {
         Some(t) if !t.title.trim().is_empty() => t.title.clone(),
         Some(_) if !f.preview.is_empty() => f.preview.clone(),
         Some(_) => "空白待办".into(),
         None => f.name.clone(),
-    };
-    let label: String = label
+    }
+}
+
+/// 回收站里一项移到系统回收站时用的目录名：待办的标题（没有时用正文开头）、项目名或工作区名，加上 id（保证不重名）。
+/// 不能用在文件名里的字符换成 _，太长的截短；整个名字不超过 max_len 个字符（不然里面的路径太长），放不下时标题再截短，
+/// 一个字都放不下就只用 id
+fn readable_entry_name(f: &RecycleFile, id: &str, max_len: usize) -> String {
+    let label: String = entry_label(f)
         .chars()
         .map(|c| if INVALID_CHARS.contains(&c) || c.is_control() { '_' } else { c })
         .take(40)
@@ -4136,7 +4158,7 @@ mod tests {
         let left: Vec<String> = s.list_recycle().unwrap().into_iter().map(|e| e.id).collect();
         assert_eq!(left, [rc]);
 
-        assert_eq!(s.empty_recycle().unwrap(), PurgeResult { moved: 1, too_long: 0 });
+        assert_eq!(s.empty_recycle().unwrap(), PurgeResult { moved: 1, too_long: 0, errors: Vec::new() });
         assert!(s.list_recycle().unwrap().is_empty());
         assert_eq!(fs::read_dir(s.root().join(TRASH_DIR)).unwrap().count(), 2);
         // 名字里带路径的不认
@@ -4205,8 +4227,8 @@ mod tests {
         let entry = s.root().join(RECYCLE_DIR).join(&rid);
         assert!(path_len(&entry) + deepest_inside(&entry) > MAX_PATH_CHARS);
         // 彻底删除、清空、放满 30 天：系统回收站放不下的不交给它，留在软件的回收站里，还能恢复
-        assert_eq!(s.purge(std::slice::from_ref(&rid)).unwrap(), PurgeResult { moved: 0, too_long: 1 });
-        assert_eq!(s.empty_recycle().unwrap(), PurgeResult { moved: 0, too_long: 1 });
+        assert_eq!(s.purge(std::slice::from_ref(&rid)).unwrap(), PurgeResult { moved: 0, too_long: 1, errors: Vec::new() });
+        assert_eq!(s.empty_recycle().unwrap(), PurgeResult { moved: 0, too_long: 1, errors: Vec::new() });
         assert_eq!(s.list_recycle().unwrap().len(), 1);
         assert!(!s.root().join(TRASH_DIR).exists());
         assert!(s.restore(&[rid]).errors.is_empty());
@@ -4227,7 +4249,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("x".repeat(MAX_PATH_CHARS - 1 - len - 1)), "").unwrap();
         assert_eq!(path_len(&entry) + deepest_inside(&entry), MAX_PATH_CHARS - 1);
-        assert_eq!(s.purge(std::slice::from_ref(&rid)).unwrap(), PurgeResult { moved: 1, too_long: 0 });
+        assert_eq!(s.purge(std::slice::from_ref(&rid)).unwrap(), PurgeResult { moved: 1, too_long: 0, errors: Vec::new() });
         // 单元测试里「系统回收站」是 .trash，名字是「时间-原来的名字」
         let trashed: Vec<String> =
             fs::read_dir(s.root().join(TRASH_DIR)).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
@@ -6455,7 +6477,7 @@ mod tests {
 
         // 图片最长 227 的工作区删除后彻底删除：路径长出来的不超过 32，照样移到系统回收站（单元测试里是 .trash）
         let rid = s.delete_workspace("w").unwrap();
-        assert_eq!(s.purge(&[rid]).unwrap(), PurgeResult { moved: 1, too_long: 0 });
+        assert_eq!(s.purge(&[rid]).unwrap(), PurgeResult { moved: 1, too_long: 0, errors: Vec::new() });
     }
 
     #[test]
@@ -6892,5 +6914,83 @@ mod tests {
         // 能写了以后再试：只建出一条
         s.quick_capture("w", "p", "记一下\n内容").unwrap();
         assert_eq!(todos_in(&s, "p").len(), 2);
+    }
+
+    /// 让回收站里的一项（文件夹 dir）移不走，直到丢掉返回的 Hold：Unix 上去掉文件夹的写权限（移到别的文件夹要改它
+    /// 里面的 ..），Windows 上开着它里面的文件 name、不许别人删（文件夹里有这样开着的文件时改不了名、移不走）
+    struct Hold {
+        #[cfg(windows)]
+        _file: File,
+        #[cfg(unix)]
+        dir: PathBuf,
+    }
+
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+
+    fn hold_entry(dir: &Path, name: &str) -> Hold {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = name;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+            Hold { dir: dir.to_path_buf() }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let file = OpenOptions::new().read(true).share_mode(0).open(dir.join(name)).unwrap();
+            Hold { _file: file }
+        }
+    }
+
+    #[test]
+    fn purge_goes_on_when_an_entry_cannot_be_moved() {
+        let (_tmp, s) = store("purge-stuck");
+        s.create_workspace("w").unwrap();
+        s.create_project("w", "p").unwrap();
+        let a = s.create_todo("w", "p", "被占着的", "").unwrap();
+        let b = s.create_todo("w", "p", "能移走的", "").unwrap();
+        let c = s.create_todo("w", "p", "也能移走的", "").unwrap();
+        let ra = s.delete_todo("w", "p", &a.id).unwrap();
+        let rb = s.delete_todo("w", "p", &b.id).unwrap();
+        let rc = s.delete_todo("w", "p", &c.id).unwrap();
+        let recycle = s.root().join(RECYCLE_DIR);
+        // a 放了超过 30 天
+        let entry = recycle.join(&ra).join(ENTRY_FILE);
+        let mut f: RecycleFile = serde_json::from_slice(&fs::read(&entry).unwrap()).unwrap();
+        f.deleted_at -= (RECYCLE_KEEP_DAYS + 1) * 86_400_000;
+        fs::write(&entry, serde_json::to_vec(&f).unwrap()).unwrap();
+        let entry_before = fs::read(&entry).unwrap();
+        let hold = hold_entry(&recycle.join(&ra), &format!("{}.md", a.id));
+
+        // 彻底删除几项：a 移不走，接着处理后面的；结果里写明哪一项没移走、为什么
+        let r = s.purge(&[ra.clone(), rb]).unwrap();
+        assert_eq!((r.moved, r.too_long, r.errors.len()), (1, 0, 1), "{r:?}");
+        assert!(r.errors[0].starts_with("「被占着的」") && r.errors[0].contains("删除失败"), "{:?}", r.errors);
+        // a 原样留着：名字还是原来的 id，说明没改（没记下移走的时间，30 天的计时不重新算）
+        let left: Vec<String> = s.list_recycle().unwrap().into_iter().map(|e| e.id).collect();
+        assert_eq!(left, [rc.clone(), ra.clone()]);
+        assert_eq!(fs::read(&entry).unwrap(), entry_before);
+
+        // 清空：同样接着处理别的
+        let r = s.empty_recycle().unwrap();
+        assert_eq!((r.moved, r.errors.len()), (1, 1), "{r:?}");
+        assert_eq!(fs::read(&entry).unwrap(), entry_before);
+
+        // 启动时放满 30 天的移不走：留着，下次启动再试
+        assert_eq!(s.purge_expired(RECYCLE_KEEP_DAYS).unwrap().errors.len(), 1);
+        assert_eq!(fs::read(&entry).unwrap(), entry_before);
+        drop(hold);
+        let r = s.purge_expired(RECYCLE_KEEP_DAYS).unwrap();
+        assert_eq!((r.moved, r.errors.len()), (1, 0), "{r:?}");
+        assert!(s.list_recycle().unwrap().is_empty());
     }
 }

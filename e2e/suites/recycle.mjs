@@ -120,6 +120,32 @@ export default async function (t) {
   await binAction("要彻底删除的", "restore");
   check("还能恢复到原来的位置", t.exists(`工作/需求/${z.id}.md`) && t.meta("工作", "需求").some((w) => w.id === z.id && w.title === "要彻底删除的"));
 
+  // 清空时有一项移不走（里面的文件正被别的程序占着）：别的照常移走，这一项原样留着（名字、说明都不变：放满 30 天的计时
+  // 不重新算），提示没清掉的是哪一项、为什么
+  const stuck = await m.invoke("create_todo", { workspace: "工作", project: "需求", title: "被占着的", content: "S" });
+  const rs = await m.invoke("delete_todo", { workspace: "工作", project: "需求", id: stuck.id });
+  const stuckEntry = t.read(`.recycle/${rs}/entry.json`);
+  const others = recycled().length - 1;
+  const lockS = await win.lockFile(t.file(`.recycle/${rs}/${stuck.id}.md`), 5);
+  await m.clearToasts();
+  await m.ev(`button("清空", document.querySelector(".recycle-foot")).click(); return 1`);
+  await confirm("清空");
+  const stuckToast = await m.toast();
+  const stuckLeft = recycled();
+  // 它里面的东西也没有零零碎碎地进了 Windows 回收站
+  const stuckInBin = win.recycleBin().filter((b) => b.from.includes(rs));
+  await lockS.released;
+  check(
+    "清空时有一项移不走：别的照常移到 Windows 回收站，这一项原样留着，提示是哪一项没移走",
+    stuckLeft.join() === rs &&
+      t.read(`.recycle/${rs}/entry.json`) === stuckEntry &&
+      t.exists(`.recycle/${rs}/${stuck.id}.md`) &&
+      !stuckInBin.length &&
+      stuckToast.includes(`${others} 项移到了 Windows 回收站`) &&
+      /有 1 项没能移到 Windows 回收站.*「被占着的」/.test(stuckToast),
+    { stuckLeft, stuckToast, stuckInBin },
+  );
+
   const left = recycled().length;
   await m.clearToasts();
   await m.ev(`button("清空", document.querySelector(".recycle-foot")).click(); return 1`);

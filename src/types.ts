@@ -119,6 +119,8 @@ export interface PurgeResult {
   moved: number;
   /** 里面的路径太长、Windows 回收站放不下，留在软件的回收站里的 */
   tooLong: number;
+  /** 移不走（有文件被别的程序占用等）、原样留在软件的回收站里的，每项一条原因（带着标题） */
+  errors: string[];
 }
 
 export interface SaveResult {

@@ -84,7 +84,17 @@ function RecycleBinDialog({ open, onClose }: { open: boolean; onClose: () => voi
     setBusy(all ? "*" : ids[0]);
     try {
       const r = all ? await api.emptyRecycle() : await api.purgeRecycled(ids);
-      if (r.moved) message.success(all ? `已清空回收站，${r.moved} 项移到了 Windows 回收站` : "已移到 Windows 回收站");
+      const failed = r.errors.length;
+      if (r.moved)
+        message.success(
+          !all ? "已移到 Windows 回收站" : failed ? `${r.moved} 项移到了 Windows 回收站` : `已清空回收站，${r.moved} 项移到了 Windows 回收站`,
+        );
+      // 移不走的（有文件被别的程序占用等）原样留在这里，别的照常移走
+      if (failed)
+        message.error(
+          `${all ? `有 ${failed} 项` : ""}没能移到 Windows 回收站，留在了回收站里：${r.errors.slice(0, 3).join("；")}${failed > 3 ? "……" : ""}`,
+          8,
+        );
       // 里面的路径太长、Windows 回收站放不下的留在这里（交给它可能失败，也可能被直接删掉），还能恢复
       if (r.tooLong)
         message.warning(
