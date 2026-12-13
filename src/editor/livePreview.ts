@@ -276,8 +276,11 @@ function buildPreview(view: EditorView, sel: readonly SelectionRange[] | null): 
   // 选区碰到 [from, to]（含两端）时显示原文
   const touches = (from: number, to: number) => !!sel?.some((r) => r.from <= to && r.to >= from);
   const touchesLines = (from: number, to: number) => touches(doc.lineAt(from).from, doc.lineAt(to).to);
+  // ViewPlugin 给的替换装饰（藏起标记、换成小部件）不能跨过换行，否则 CodeMirror 在建编辑器、dispatch 时直接抛异常，
+  // 整个界面出错。合法的 Markdown 里链接、图片可以写成几行，这样的显示原文（见下面的 Link、Image）
+  const sameLine = (from: number, to: number) => to <= doc.lineAt(from).to;
   const hide = (from: number, to: number) => {
-    if (to > from) out.push(hidden.range(from, to));
+    if (to > from && sameLine(from, to)) out.push(hidden.range(from, to));
   };
   const isSpace = (pos: number) => doc.sliceString(pos, pos + 1) === " ";
 
@@ -383,8 +386,9 @@ function buildPreview(view: EditorView, sel: readonly SelectionRange[] | null): 
             // 只留下 [ ] 里的文字：藏起 "[" 和 "](地址)" / "][引用]"。
             // 文字是空的（[](地址)、[][引用]、Ctrl+K 插入的 []()）显示原文：藏起标记就什么都看不见了，
             // 而且空的范围加不了样式（CodeMirror 抛异常，整个实时渲染停掉）
+            // 地址、标题、引用写到了下一行（[文字](\n地址)、[文字](地址\n"标题")、[a][b\nc]）的也显示原文：藏不了跨行的那一段
             const [open, close] = node.getChildren("LinkMark");
-            if (!open || !close || close.from <= open.to) return;
+            if (!open || !close || close.from <= open.to || !sameLine(close.from, node.to)) return;
             hide(open.from, open.to);
             hide(close.from, node.to);
             const url = linkTarget(state, node);
@@ -398,8 +402,9 @@ function buildPreview(view: EditorView, sel: readonly SelectionRange[] | null): 
           }
 
           case "Image": {
-            // 光标（选区）不在这一行时显示成图片（images.ts）；在这一行时显示原文，里面的标记也不藏
-            if (touchesLines(node.from, node.to)) return false;
+            // 光标（选区）不在这一行时显示成图片（images.ts）；在这一行时显示原文，里面的标记也不藏。
+            // 写成了几行的（说明、地址、标题里有换行）一直显示原文：换成图片的装饰不能跨行
+            if (touchesLines(node.from, node.to) || !sameLine(node.from, node.to)) return false;
             const [open, close] = node.getChildren("LinkMark");
             const alt = open && close ? doc.sliceString(open.to, close.from) : "";
             const widget = new ImageWidget(linkTarget(state, node) ?? "", alt, inDoneRanges(doneRanges, node.from));
@@ -442,7 +447,8 @@ function buildPreview(view: EditorView, sel: readonly SelectionRange[] | null): 
             const task = node.nextSibling?.name === "Task" ? node.nextSibling : null;
             const marker = task?.firstChild?.name === "TaskMarker" ? task.firstChild : null;
             const bullet = node.parent?.parent?.name === "BulletList";
-            if (marker && task) {
+            // 任务框不在列表符号这一行的（符号后面直接换行）不换成复选框，照普通的列表符号：替换的装饰不能跨行
+            if (marker && task && sameLine(node.from, marker.to)) {
               // "- [ ] " → 复选框；有序列表保留序号
               if (touches(bullet ? node.from : marker.from, marker.to)) return;
               if (bullet) hide(node.from, marker.from);
