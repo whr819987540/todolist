@@ -36,7 +36,7 @@
 //! 文件在但元数据里没有的（例如用户手动拷进来的 .md）会被自动补登记。
 //!
 //! 正文一律按 UTF-8 写入；拷进来的文件可能是 GBK 或带 BOM 的 UTF-16，读取时识别编码，
-//! 认不出来的只读，不允许在软件里保存，免得把原文件覆盖成乱码。
+//! 认不出来的只读，不允许在软件里保存，免得把原文件覆盖成乱码。读出来的换行统一成 \n，保存时原文件以 \r\n 为主的换回 \r\n。
 //!
 //! 左侧列表显示的正文开头（预览）要读每个 .md 的开头，待办多了很慢（窗口每次获得焦点都要重新加载），
 //! 所以缓存在内存里，按文件的修改时间和大小判断是否失效；全文搜索用的正文全文同样缓存在内存里。
@@ -977,7 +977,7 @@ impl Store {
         let path = Self::todo_file(&dir, id)?;
         let (meta, idx) = meta_with_entry(&dir, id)?;
         let bytes = fs::read(&path).map_err(|e| format!("读取待办失败：{e}"))?;
-        let Decoded { text: content, encoding } = decode_text(&bytes, true);
+        let Decoded { text: content, encoding, .. } = decode_text(&bytes, true);
         let mtime = mtime_ms(&path).unwrap_or(0);
         Ok(TodoDetail {
             summary: summary_of(&meta.todos[idx], mtime, make_preview(&content)),
@@ -1011,12 +1011,18 @@ impl Store {
                 });
             }
         }
+        let old = fs::read(&path).ok().map(|b| decode_text(&b, true));
         // 认不出编码的文件界面上是只读的，这里再挡一次；force 是用户在冲突对话框里明确选了覆盖
-        let unknown = fs::read(&path).is_ok_and(|b| decode_text(&b, true).encoding == TextEncoding::Unknown);
-        if unknown && !force {
+        if old.as_ref().is_some_and(|d| d.encoding == TextEncoding::Unknown) && !force {
             return Err("正文文件不是 UTF-8 或 GBK 编码，为免损坏原文件不能在这里保存，请用默认程序打开编辑".into());
         }
-        atomic_write(&path, content.as_bytes()).map_err(|e| format!("保存失败：{e}"))?;
+        // 正文按原样保存：编辑器里的换行统一成了 \n，原文件以 \r\n 为主（Windows 的记事本、VS Code 等写的）时换回 \r\n，
+        // 不能改一个字就把整个文件的换行都换掉。编码照需求转存为 UTF-8
+        let data = match old {
+            Some(d) if d.crlf => Cow::Owned(content.replace("\r\n", "\n").replace('\n', "\r\n")),
+            _ => Cow::Borrowed(content),
+        };
+        atomic_write(&path, data.as_bytes()).map_err(|e| format!("保存失败：{e}"))?;
         // 很快地连着保存两次、长度又一样时，修改时间和大小可能都没变，缓存认不出来，这里直接丢掉
         g.forget_todo(&dir, id);
         let mtime = mtime_ms(&path).unwrap_or_else(now_ms);
@@ -2848,8 +2854,11 @@ pub(crate) fn strip_bom(bytes: &[u8]) -> &[u8] {
 }
 
 struct Decoded {
+    /// 正文，换行统一成 \n（编辑器、搜索、预览、比较内容时都不用管原来是哪种换行）
     text: String,
     encoding: TextEncoding,
+    /// 原来的换行以 \r\n 为主（Windows 的记事本等写的）：保存时换回 \r\n
+    crlf: bool,
 }
 
 /// 识别编码并解码正文：有 BOM 按 BOM，没有就先试 UTF-8、再试 GBK；都不行时尽量解出来并标记为 Unknown。
@@ -2870,7 +2879,9 @@ fn decode_text(bytes: &[u8], complete: bool) -> Decoded {
         let enc = bom.map_or(UTF_8, |(enc, _)| enc);
         (enc.decode_without_bom_handling(body).0.into_owned(), TextEncoding::Unknown)
     });
-    Decoded { text: text.replace("\r\n", "\n"), encoding }
+    let crlf_count = text.matches("\r\n").count();
+    let crlf = crlf_count > text.matches('\n').count() - crlf_count;
+    Decoded { text: text.replace("\r\n", "\n"), encoding, crlf }
 }
 
 /// 按指定编码严格解码：有非法字节，或解出了 NUL（正常文本不会有，多半是不带 BOM 的 UTF-16 或二进制文件，
@@ -5219,11 +5230,11 @@ mod tests {
         assert_eq!(preview("gbk"), "周会 讨论排期");
         assert_eq!(preview("utf16"), "待办 A");
 
-        // GBK：正常显示，保存后转成 UTF-8
+        // GBK：正常显示，保存后转成 UTF-8（换行照原文件的 CRLF）
         let d = s.read_todo("w", "p", "gbk").unwrap();
         assert_eq!((d.content.as_str(), d.encoding), ("# 周会\n讨论排期", TextEncoding::Gbk));
         assert!(s.save_todo_content("w", "p", "gbk", "# 周会\n改过了", Some(d.mtime), false).unwrap().saved);
-        assert_eq!(fs::read(dir.join("gbk.md")).unwrap(), "# 周会\n改过了".as_bytes());
+        assert_eq!(fs::read(dir.join("gbk.md")).unwrap(), "# 周会\r\n改过了".as_bytes());
         assert_eq!(s.read_todo("w", "p", "gbk").unwrap().encoding, TextEncoding::Utf8);
 
         assert_eq!(s.read_todo("w", "p", "utf16").unwrap().encoding, TextEncoding::Utf16);
@@ -7103,5 +7114,48 @@ mod tests {
         let meta = read_meta(&p_dir).unwrap();
         fs::create_dir_all(p_dir.join(ASSETS_DIR).join("x_")).unwrap();
         assert!(id_taken(&p_dir, &meta, "x "));
+    }
+
+    #[test]
+    fn crlf_files_keep_their_line_endings_when_saved() {
+        let (_tmp, s) = store("crlf");
+        s.create_workspace("w").unwrap();
+        s.create_project("w", "p").unwrap();
+        let dir = s.project_path("w", "p").unwrap();
+        let raw = |name: &str| fs::read_to_string(dir.join(format!("{name}.md"))).unwrap();
+        // 记事本、VS Code 写的 CRLF 文件：编辑器里统一成 \n
+        fs::write(dir.join("记事本.md"), "# 标题\r\n\r\n第一行\r\n第二行\r\n").unwrap();
+        let d = s.read_todo("w", "p", "记事本").unwrap();
+        assert_eq!(d.content, "# 标题\n\n第一行\n第二行\n");
+        // 改一个字保存：照样用 CRLF 写回，只有改的那个字不一样
+        let r = s.save_todo_content("w", "p", "记事本", &d.content.replace("第一行", "第1行"), Some(d.mtime), false).unwrap();
+        assert!(r.saved);
+        assert_eq!(raw("记事本"), "# 标题\r\n\r\n第1行\r\n第二行\r\n");
+        // 读回来还是 \n；下次保存核对修改时间照常对得上，接着用 CRLF
+        let d = s.read_todo("w", "p", "记事本").unwrap();
+        assert_eq!((d.content.as_str(), d.mtime), ("# 标题\n\n第1行\n第二行\n", r.mtime));
+        assert!(s.save_todo_content("w", "p", "记事本", "新的\n两行", Some(d.mtime), false).unwrap().saved);
+        assert_eq!(raw("记事本"), "新的\r\n两行");
+        // 搜索、预览不受换行影响
+        assert_eq!(s.search(None, "新的").unwrap()[0].snippet, "新的 两行");
+        assert_eq!(s.read_todo("w", "p", "记事本").unwrap().summary.preview, "新的 两行");
+
+        // GBK 的 CRLF 文件：照需求转存成 UTF-8，换行照旧是 CRLF
+        fs::write(dir.join("gbk.md"), encoding_rs::GBK.encode("# 周会\r\n讨论排期\r\n").0).unwrap();
+        let g = s.read_todo("w", "p", "gbk").unwrap();
+        s.save_todo_content("w", "p", "gbk", &format!("{}补充\n", g.content), Some(g.mtime), false).unwrap();
+        assert_eq!(raw("gbk"), "# 周会\r\n讨论排期\r\n补充\r\n");
+
+        // 以 \n 为主的（夹着一处 \r\n）、没有换行的、新建的：用 \n
+        fs::write(dir.join("混合.md"), "甲\n乙\n丙\r\n").unwrap();
+        let m = s.read_todo("w", "p", "混合").unwrap();
+        s.save_todo_content("w", "p", "混合", "甲\n乙\n丙\n丁", Some(m.mtime), false).unwrap();
+        assert_eq!(raw("混合"), "甲\n乙\n丙\n丁");
+        fs::write(dir.join("一行.md"), "一行").unwrap();
+        s.save_todo_content("w", "p", "一行", "一行\n两行", None, false).unwrap();
+        assert_eq!(raw("一行"), "一行\n两行");
+        let t = s.create_todo("w", "p", "新的", "一\n二").unwrap();
+        s.save_todo_content("w", "p", &t.id, "一\n二\n三", None, false).unwrap();
+        assert_eq!(raw(&t.id), "一\n二\n三");
     }
 }
