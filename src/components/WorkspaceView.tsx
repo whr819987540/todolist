@@ -582,6 +582,9 @@ export default function WorkspaceView({ initialWorkspace, initialSel, onHome, ha
     return out;
   }, [picked, loaded, workspaces]);
   const batchMode = pickedItems.length > 1;
+  // 有焦点的一组正显示着的标签。批量操作时同显示概览，没有：批量操作挡住的那条不高亮，Ctrl+W 不关它、Ctrl+Tab 从头切起，
+  // 「用默认程序打开」等作用于一条待办的快捷键也不作用于它
+  const shownTodo = batchMode ? null : activeTodo;
   // 实际在多选的键：选中的被删、移走（在外部也算）、所在工作区取消选中后只剩一条或没有了时，不算在多选，
   // 留下的那条也不高亮，下次 Ctrl+单击从打开着的那条重新开始
   const pickedKeys = useMemo(
@@ -612,7 +615,7 @@ export default function WorkspaceView({ initialWorkspace, initialSel, onHome, ha
     reveal(t.workspace, t.project);
     setFocusTitleId(null);
     const id = editorGroups.groups[at]?.id;
-    const showing = at === group ? (batchMode ? null : activeTodo) : otherTodos[at];
+    const showing = at === group ? shownTodo : otherTodos[at];
     if (at !== group) focusEditorGroup(at);
     if (id && showing && sameTodo(showing, t)) {
       if (at !== group) setSel(s);
@@ -640,7 +643,8 @@ export default function WorkspaceView({ initialWorkspace, initialSel, onHome, ha
 
   /**
    * 关掉第 at 组（默认有焦点的一组）的这些标签（关掉时和切到别的待办一样先存盘）。正显示着的被关掉时切到右边的标签（右边没有时
-   * 左边的）；这一组显示出来的都关掉了：分屏时焦点到另一组（这一组的标签都关掉了就消失），不分屏时显示它所在的项目
+   * 左边的）；这一组显示出来的都关掉了：分屏时焦点到另一组（这一组的标签都关掉了就消失），不分屏时显示它所在的项目。
+   * 批量操作时右侧仍显示批量操作，被它挡住的那条关掉了的话，取消多选后回到的是上面说的那个，不再把关掉的开回来
    */
   const closeTabs = (closing: readonly TodoRef[], at = group) => {
     if (!closing.length) return;
@@ -654,6 +658,16 @@ export default function WorkspaceView({ initialWorkspace, initialSel, onHome, ha
     const otherTodo = other === undefined ? null : otherTodos[other];
     closeTodoTabs(group, closing);
     if (next === undefined || !activeTodo) return;
+    if (batchMode) {
+      // 不经 setSel：它会取消多选
+      selHow.current = "replace";
+      setSelState(
+        next
+          ? { workspace: next.workspace, project: next.project, todoId: next.todoId }
+          : { workspace: activeTodo.workspace, project: activeTodo.project },
+      );
+      return;
+    }
     if (next) activateTab(next);
     else if (otherId && otherTodo) {
       const i = readEditorGroups().groups.findIndex((g) => g.id === otherId);
@@ -669,7 +683,7 @@ export default function WorkspaceView({ initialWorkspace, initialSel, onHome, ha
    * 分屏的快捷键、标签栏右边的分屏菜单（见 tabs.ts 的 splitGroups）：todo 是不分屏时在新的一边打开的（默认是有焦点的一组
    * 正显示着的）。新的一边先显示它，焦点放进正文，光标、滚动和原来那一边一样
    */
-  const split = (direction: SplitDirection, todo: TodoRef | null = batchMode ? null : activeTodo) => {
+  const split = (direction: SplitDirection, todo: TodoRef | null = shownTodo) => {
     if (!splitShown && !todo) {
       message.info("右侧显示着一条待办时才能分屏");
       return;
@@ -695,7 +709,7 @@ export default function WorkspaceView({ initialWorkspace, initialSel, onHome, ha
     const src = editorGroups.groups[from];
     const dst = editorGroups.groups[to];
     if (!src || !dst) return;
-    const showing = from === group ? activeTodo : otherTodos[from];
+    const showing = from === group ? shownTodo : otherTodos[from];
     const pos = showing && sameTodo(showing, moving) ? editorRefOf(src.id).current?.position() : null;
     if (pos) writeGroupEditPosition(dst.id, moving.workspace, moving.project, moving.todoId, pos);
     moveTodoTabToGroup(from, moving, to, target, place);
@@ -846,12 +860,12 @@ export default function WorkspaceView({ initialWorkspace, initialSel, onHome, ha
   /** 各组显示出来的标签，没显示的一组是空的；Alt+← / Alt+→ 在两组之间连着切 */
   const shownGroupTabs = groupTabs.map((tabs, i) => (shownGroups.includes(i) ? tabs : []));
   const currents = editorGroups.groups.map((g) => g.current);
-  const tabsRef = useRef({ shownTabs, shownGroupTabs, currents, group, focusedId, activeTodo, activateTab, closeTabs, split });
+  const tabsRef = useRef({ shownTabs, shownGroupTabs, currents, group, focusedId, shownTodo, activateTab, closeTabs, split });
   const focusGroupRef = useRef(focusGroupAt);
   useEffect(() => {
     kbRef.current = { actionsFor, sel, selTree, selTodo, keys: settingsInfo?.settings };
     focusMainRef.current = focusMain;
-    tabsRef.current = { shownTabs, shownGroupTabs, currents, group, focusedId, activeTodo, activateTab, closeTabs, split };
+    tabsRef.current = { shownTabs, shownGroupTabs, currents, group, focusedId, shownTodo, activateTab, closeTabs, split };
     focusGroupRef.current = focusGroupAt;
   });
   // 最后获得焦点或用鼠标点过的一侧。焦点不在左右任何一侧时 Alt+方向键按它算：切标签时编辑器重建的一瞬间焦点不在
@@ -923,8 +937,9 @@ export default function WorkspaceView({ initialWorkspace, initialSel, onHome, ha
         if (!e.repeat && !dialog) tabsRef.current.split(sameShortcut(combo, keys.splitRightShortcut) ? "row" : "column");
         return;
       }
-      // 设置里可修改的快捷键，作用于当前选中的待办（优先于下面的内置快捷键）；对话框里不响应
-      if (sel.project && selTodo && combo && keys && !dialog) {
+      // 设置里可修改的快捷键，作用于当前选中的待办（优先于下面的内置快捷键）；对话框里不响应。多选时右侧显示批量操作，
+      // 选中的待办被挡在后面，不作用于它（「标记完成 / 未完成」在上面作用于多选的这些，焦点在输入框里时都不起作用）
+      if (sel.project && selTodo && combo && keys && !dialog && pickedItems.length < 2) {
         if (sameShortcut(combo, keys.toggleDoneShortcut)) {
           e.preventDefault();
           if (!e.repeat) a.toggleDone(sel.project, selTodo, true);
@@ -946,8 +961,8 @@ export default function WorkspaceView({ initialWorkspace, initialSel, onHome, ha
         if (dialog) return;
         e.preventDefault();
         if (heldAfterClose) return;
-        const { shownTabs, shownGroupTabs, currents, group, activeTodo, activateTab, closeTabs } = tabsRef.current;
-        const at = tabIndex(shownTabs, activeTodo);
+        const { shownTabs, shownGroupTabs, currents, group, shownTodo, activateTab, closeTabs } = tabsRef.current;
+        const at = tabIndex(shownTabs, shownTodo);
         const side = sideOf(document.activeElement) ?? region.current;
         if (side === "main" && at >= 0 && pickedItems.length < 2 && e.key !== "ArrowDown") {
           if (e.key === "ArrowUp") {
@@ -957,7 +972,7 @@ export default function WorkspaceView({ initialWorkspace, initialSel, onHome, ha
             }
             return;
           }
-          const next = stepAcrossGroups(shownGroupTabs, currents, group, activeTodo, e.key === "ArrowRight" ? 1 : -1);
+          const next = stepAcrossGroups(shownGroupTabs, currents, group, shownTodo, e.key === "ArrowRight" ? 1 : -1);
           if (next) {
             activateTab(next.tab, next.group);
             return;
@@ -987,14 +1002,15 @@ export default function WorkspaceView({ initialWorkspace, initialSel, onHome, ha
         if (editorRefOf(tabsRef.current.focusedId).current?.find(combo === "Ctrl+H")) return;
         if (combo === "Ctrl+F") searchRef.current?.focus({ cursor: "all" });
       } else if (combo === "Ctrl+W" || combo === "Ctrl+Tab" || combo === "Ctrl+Shift+Tab") {
-        // 关掉正显示着的标签 / 切到下一个、上一个标签。对话框里不响应
+        // 关掉正显示着的标签 / 切到下一个、上一个标签。对话框里不响应；显示概览、批量操作时没有正显示着的标签：Ctrl+W 什么都不关，
+        // Ctrl+Tab / Ctrl+Shift+Tab 切到第一个 / 最后一个
         e.preventDefault();
         if (dialog) return;
-        const { shownTabs, activeTodo, activateTab, closeTabs } = tabsRef.current;
+        const { shownTabs, shownTodo, activateTab, closeTabs } = tabsRef.current;
         if (combo !== "Ctrl+W") {
-          const next = stepTab(shownTabs, activeTodo, combo === "Ctrl+Tab" ? 1 : -1);
+          const next = stepTab(shownTabs, shownTodo, combo === "Ctrl+Tab" ? 1 : -1);
           if (next) activateTab(next);
-        } else if (activeTodo && !e.repeat) closeTabs([activeTodo]);
+        } else if (shownTodo && !e.repeat) closeTabs([shownTodo]);
       } else if (ctrl && key === "n") {
         // 在当前项目新建待办。对话框里不响应（不能在对话框后面新建、打开）
         e.preventDefault();
@@ -1174,7 +1190,7 @@ export default function WorkspaceView({ initialWorkspace, initialSel, onHome, ha
                     <EditorTabs
                       group={i}
                       tabs={tabs}
-                      active={focused ? activeTodo : other}
+                      active={focused ? shownTodo : other}
                       activeDirty={!!dirtyOf[g.id]}
                       dim={splitShown && !focused}
                       split={splitShown ? editorGroups.direction : null}

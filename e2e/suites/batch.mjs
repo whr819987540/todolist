@@ -20,6 +20,27 @@ export default async function (t) {
   await m.ev(`return await openTodo("工作", "需求", "A")`);
   await pick("工作", "需求", "B");
   check("打开着 A 时 Ctrl+单击 B：两条都选中，右侧显示批量操作", (await picked()).join() === "工作/需求/A,工作/需求/B" && (await panel()) === "已选择 2 条待办", await picked());
+
+  // 批量操作时标签仍在，没有哪个高亮；Ctrl+W 不关掉挡在后面的 A，Ctrl+Tab 同显示概览时切到第一个标签（取消多选）
+  const tabState = () =>
+    m.ev(`return { tabs: [...document.querySelectorAll(".editor-tab")].map((e) => JSON.parse(e.dataset.tab)[2]).join(" "),
+      active: document.querySelectorAll(".editor-tab.active").length, title: document.querySelector(".editor-title")?.value ?? null }`);
+  const inBatch = await tabState();
+  check("批量操作时标签仍在，没有哪个高亮", inBatch.tabs === "A" && inBatch.active === 0, inBatch);
+  await m.ev(`document.activeElement?.blur(); return 1`);
+  await m.press("Ctrl+W");
+  await t.sleep(500);
+  const afterW = { ...(await tabState()), panel: await panel() };
+  check("批量操作时 Ctrl+W 什么都不关：挡在后面的那条的标签还在，仍显示批量操作", afterW.tabs === "A" && afterW.panel === "已选择 2 条待办", afterW);
+  await m.press("Ctrl+Tab");
+  await t.until(async () => (await tabState()).title === "A");
+  const afterTab = { ...(await tabState()), panel: await panel(), picked: await picked() };
+  check(
+    "批量操作时 Ctrl+Tab 切到第一个标签，显示那条待办、取消多选",
+    afterTab.title === "A" && afterTab.active === 1 && afterTab.panel === null && !afterTab.picked.length,
+    afterTab,
+  );
+  await pick("工作", "需求", "B");
   await pick("工作", "需求", "B");
   check("Ctrl+单击选中的那条取消它", (await panel()) === null);
   await m.click(await at("工作", "需求", "B"));
