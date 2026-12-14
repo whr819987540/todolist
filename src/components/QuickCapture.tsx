@@ -156,7 +156,8 @@ export default function QuickCapture({ onTheme }: { onTheme: (mode: ThemeMode) =
         variant="borderless"
         placeholder={"写下要记的事：第一行是标题，后面是正文（支持 Markdown）"}
         value={text}
-        disabled={saving}
+        // 保存期间不能改，但不禁用：禁用了会失去焦点，保存失败后焦点回不到输入框（那时还禁用着，聚焦不了）
+        readOnly={saving}
         onChange={(e) => changeText(e.target.value)}
         onKeyDown={onKeyDown}
       />

@@ -68,6 +68,21 @@ export default async function (t) {
   check("主窗口跟着刷新", (await m.ev(`await sleep(300); return [...document.querySelectorAll(".ws-card")].some((c) => c.textContent.includes("收件箱"))`)));
   check("存好后草稿清空", (await q.ev(`return localStorage.getItem("quickCaptureDraft")`)) === null);
 
+  // 保存失败（.todos.json 被别的程序占着）：提示原因，小窗留着、写的还在，焦点回到输入框（保存时禁用了输入框的话焦点就丢了），
+  // 文件放开后直接再按 Enter 就能存上
+  const lockInbox = await win.lockFile(t.file("收件箱/快速记录/.todos.json"), 3);
+  await hotkey();
+  await q.type("存不上的一条");
+  await q.press("Enter");
+  const failToast = await t.until(async () => ((await q.toast()).includes("保存失败") ? await q.toast() : ""));
+  const failed = await state();
+  check("保存失败：提示原因，小窗留着、写的还在，焦点回到输入框",
+    !!failToast && win.windows().quick?.visible && failed.text === "存不上的一条" && failed.focus, { failToast, failed });
+  await lockInbox.released;
+  await q.press("Enter");
+  await t.sleep(1200);
+  check("文件放开后再按 Enter 就存上了", inbox().some((x) => x.title === "存不上的一条") && !win.windows().quick?.visible, inbox());
+
   await hotkey();
   await q.type("写了一半的草稿");
   await q.press("Escape");
