@@ -3,7 +3,17 @@ import { act, createElement, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "./api";
-import { type ContentHits, hitKey, matchTodo, searchSnippet, tagHit, tagQuery, textKeyword, useContentSearch } from "./search";
+import {
+  type ContentHits,
+  hitKey,
+  matchRanges,
+  matchTodo,
+  searchSnippet,
+  tagHit,
+  tagQuery,
+  textKeyword,
+  useContentSearch,
+} from "./search";
 import type { SearchHit, TodoSummary } from "./types";
 
 vi.mock("./api", () => ({ api: { searchTodos: vi.fn() } }));
@@ -115,6 +125,38 @@ describe("搜索结果里显示的正文片段", () => {
   it("关键字前后的空白不算", () => {
     expect(searchSnippet(todo("整理周报", ""), "  周报 ", undefined)).toBeNull();
     expect(searchSnippet(todo("标题", "x"), "   ", "片段")).toBeNull();
+  });
+
+  it("前面有转成小写后变长的字（İ）：片段里照样有关键字", () => {
+    const snip = searchSnippet(todo("标题", `${"İ".repeat(20)}关键字在这里`), "关键字", undefined);
+    expect(snip).toBe(`…${"İ".repeat(12)}关键字在这里`);
+  });
+});
+
+// 关键字高亮（侧栏、首页的搜索结果）：标出原文里关键字所在的那一段，不区分大小写
+describe("关键字在原文里的位置（matchRanges）", () => {
+  const marked = (text: string, kw: string) => matchRanges(text, kw).map(([s, e]) => text.slice(s, e));
+
+  it("不区分大小写，每一处都标出来", () => {
+    expect(matchRanges("Apple apple APPLE", "apple")).toEqual([
+      [0, 5],
+      [6, 11],
+      [12, 17],
+    ]);
+    expect(marked("😀Apple", "APPLE")).toEqual(["Apple"]);
+    expect(matchRanges("没有", "关键字")).toEqual([]);
+    expect(matchRanges("文字", "")).toEqual([]);
+  });
+
+  it("前面有转成小写后变长的字（İ 变成 i 加附加点）：位置不错开", () => {
+    expect(marked("İstanbul", "stanbul")).toEqual(["stanbul"]);
+    expect(marked("İİ 周报 abc", "周报")).toEqual(["周报"]);
+    expect(marked("İ😀x İ😀x", "x")).toEqual(["x", "x"]);
+  });
+
+  it("命中处落在这样的字中间：整个字都算进去", () => {
+    expect(marked("İx", "i")).toEqual(["İ"]);
+    expect(marked("İİ", "\u0307i")).toEqual(["İİ"]);
   });
 });
 

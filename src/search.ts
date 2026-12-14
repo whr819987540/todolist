@@ -41,6 +41,46 @@ export function matchTodo(t: TodoSummary, keyword: string): boolean {
   return t.title.toLowerCase().includes(k) || t.preview.toLowerCase().includes(k) || t.tags.some((x) => x.toLowerCase().includes(k));
 }
 
+/**
+ * 文字里关键字出现的地方（不区分大小写，同 matchTodo 用 toLowerCase），按原文的下标 [开始, 结束)，从前往后、不重叠。
+ * 有的字转成小写后变长（如 İ 变成 i 加一个附加点），不能拿小写后的下标直接截原文：这时逐字转小写，记下小写后的每个位置
+ * 来自原文的哪个字；命中处的头、尾落在这样的字中间时，整个字都算进去
+ */
+export function matchRanges(text: string, keyword: string): [number, number][] {
+  const k = keyword.toLowerCase();
+  if (!k) return [];
+  let lower = text.toLowerCase();
+  // 小写后第 i 个位置来自原文的哪个下标（那个字的开头）；长度没变时一一对应，不用记
+  let from: number[] | null = null;
+  if (lower.length !== text.length) {
+    lower = "";
+    from = [];
+    for (let i = 0; i < text.length; ) {
+      const ch = String.fromCodePoint(text.codePointAt(i)!);
+      const l = ch.toLowerCase();
+      lower += l;
+      for (let n = 0; n < l.length; n++) from.push(i);
+      i += ch.length;
+    }
+  }
+  const map = from;
+  /** 小写后的 [j, end) 在原文里是哪一段 */
+  const original = (j: number, end: number): [number, number] => {
+    if (!map) return [j, end];
+    const last = map[end - 1];
+    return [map[j], last + String.fromCodePoint(text.codePointAt(last)!).length];
+  };
+  const out: [number, number][] = [];
+  for (let j = lower.indexOf(k); j >= 0; j = lower.indexOf(k, j + k.length)) {
+    const [start, end] = original(j, j + k.length);
+    const prev = out[out.length - 1];
+    // 前一处的尾和这一处的头落在同一个字里：合成一段
+    if (prev && start < prev[1]) prev[1] = Math.max(prev[1], end);
+    else out.push([start, end]);
+  }
+  return out;
+}
+
 /** 搜索时这个标签要不要高亮：名字里有关键字；只按标签找时是要找的那个 */
 export function tagHit(tag: string, keyword: string): boolean {
   const k = keyword.trim();
@@ -136,8 +176,10 @@ export function searchSnippet(t: TodoSummary, keyword: string, hit: string | und
   const k = textKeyword(keyword).toLowerCase();
   if (!k || displayTitle(t).text.toLowerCase().includes(k)) return null;
   if (hit) return hit;
-  const i = t.preview.toLowerCase().indexOf(k);
-  if (i < 0) return null;
+  // 按原文的下标截（转小写后长度可能变了）
+  const at = matchRanges(t.preview, k)[0];
+  if (!at) return null;
+  const [i, end] = at;
   const start = Math.max(0, i - 12);
-  return (start > 0 ? "…" : "") + t.preview.slice(start, i + k.length + 60);
+  return (start > 0 ? "…" : "") + t.preview.slice(start, end + 60);
 }
