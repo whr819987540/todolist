@@ -550,7 +550,13 @@ fn quick_window(app: &AppHandle) -> Option<WebviewWindow> {
     if let Some(args) = main_browser_args(app) {
         builder = builder.additional_browser_args(&args);
     }
-    builder.build().ok()
+    let built = builder.build().ok();
+    // 不出现在任务栏、Alt+Tab 里，也没有标题栏，图标平时看不到；同别的窗口一样补上大图标，哪里显示出来都不是系统默认的
+    #[cfg(windows)]
+    if let Some(w) = &built {
+        set_window_icons(w);
+    }
+    built
 }
 
 /// 主窗口的 WebView2 参数：别的窗口（快速记录小窗、打印 PDF 用的）要用一样的，同一个数据目录里参数不同的 WebView 建不起来
@@ -954,6 +960,8 @@ fn set_tray_visible(app: &AppHandle, visible: bool) {
 /// Tauri 只给窗口设了小图标（ICON_SMALL），大图标和窗口类图标都是空的，
 /// Alt+Tab、任务栏缩略图等用大图标的地方就会显示系统默认图标。
 /// 这里从 exe 资源里（tauri-build 以 ID 32512 嵌入的 icon.ico）按当前 DPI 取合适尺寸，大小图标都补上。
+/// 软件建的窗口都要调：主窗口（setup）、快速记录小窗（quick_window）、导出 PDF 退回打印对话框时显示出来的窗口
+/// （show_print_dialog）。在主线程上设：后两个在别的线程里建，不跨线程 SendMessage 等主线程
 #[cfg(windows)]
 fn set_window_icons(window: &tauri::WebviewWindow) {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -963,8 +971,10 @@ fn set_window_icons(window: &tauri::WebviewWindow) {
         SM_CXSMICON, WM_SETICON,
     };
     let Ok(hwnd) = window.hwnd() else { return };
-    let hwnd = hwnd.0;
-    unsafe {
+    // HWND 是裸指针，不能直接带进主线程上执行的闭包
+    let raw = hwnd.0 as isize;
+    let _ = window.run_on_main_thread(move || unsafe {
+        let hwnd = raw as windows_sys::Win32::Foundation::HWND;
         let dpi = GetDpiForWindow(hwnd);
         let module = GetModuleHandleW(std::ptr::null());
         for (kind, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
@@ -974,7 +984,7 @@ fn set_window_icons(window: &tauri::WebviewWindow) {
                 SendMessageW(hwnd, WM_SETICON, kind as usize, icon as isize);
             }
         }
-    }
+    });
 }
 
 // ----- 全局快捷键 -----
@@ -1965,6 +1975,8 @@ fn show_print_dialog(window: &WebviewWindow, html: &Path) -> Cmd<()> {
     });
     let _ = window.set_title("导出 PDF：在打印对话框里选「另存为 PDF」，存好后关掉这个窗口");
     let _ = window.set_skip_taskbar(false);
+    // 显示在任务栏、Alt+Tab 里：同主窗口补上大图标，不然那里是系统默认的图标
+    set_window_icons(window);
     place_print_window(window);
     window.show().map_err(|e| format!("无法打开打印对话框：{e}"))?;
     let _ = window.set_focus();

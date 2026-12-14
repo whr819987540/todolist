@@ -36,6 +36,8 @@ export default async function (t) {
   t.checkForeground(fg, "弹出的小窗在前台", fg);
   check("小窗不出现在 Alt+Tab 里（工具窗口）", (w.quick.exStyle & WS_EX_TOOLWINDOW) !== 0 && (w.quick.exStyle & WS_EX_APPWINDOW) === 0, w.quick.exStyle.toString(16));
   check("小窗不出现在任务栏上", !win.taskbarButtons("快速记录").length, win.taskbarButtons("快速记录"));
+  const quickIcons = win.icons("快速记录");
+  check("小窗的大、小图标都设好了，不是系统默认的（同主窗口）", quickIcons.every((h) => h > 0), quickIcons);
   await openTargets();
   const groups = await q.ev(`return [...document.querySelectorAll(".ant-select-item-group")].map((g) => g.textContent)`);
   check("第一次用时默认存到「收件箱 / 快速记录」，注明保存时新建", s.target === "收件箱 / 快速记录" && groups[0] === "保存时新建", { target: s.target, groups });
