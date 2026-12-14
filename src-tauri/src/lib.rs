@@ -2294,12 +2294,34 @@ fn clean_up_on_exit(app: &AppHandle) {
 /// 设了这个钩子，插件默认的钩子 cleanup_before_exit（删掉托盘图标、清空 resources table、在 Windows 上藏起所有窗口）就不跑了，
 /// 这里也不调它：这时还不知道安装程序能不能运行起来，运行不起来时软件照常运行，它做的恢复不回来。托盘图标只是藏起来，
 /// 安装程序没运行起来时 install_update 再显示回来。
-/// 跑在 install_update 的后台线程里，这时主线程空着：转到主线程上做的（读窗口的状态、藏托盘图标）不会卡住
+/// 跑在 install_update 的后台线程里：记窗口状态转到主线程上做（见 save_window_state_on_main_thread），藏托盘图标
+/// 是 TrayIcon 自己转到主线程上做、等它做完，都不拿主线程上也要用的锁
 fn before_update_exit(app: &AppHandle) {
-    let _ = app.save_window_state(window_state_flags());
+    save_window_state_on_main_thread(app);
     clean_up_on_exit(app);
     set_tray_visible(app, false);
 }
+
+/// 在主线程上记下窗口的大小位置（记住窗口状态的插件的 save_window_state），等它做完，最多等 SAVE_WINDOW_STATE_WAIT。
+/// 不能在别的线程里直接调：save_window_state 拿着插件的缓存锁问窗口最大化没有、大小、位置，在别的线程里问时要等主线程
+/// 回话（tauri-runtime-wry 的 getter 发消息给主线程再等着收）；主线程这时要是正在处理主窗口的移动、改大小、关闭事件，
+/// 插件的事件处理也要拿这把锁，两边互相等着，卡死：安装程序运行不起来，软件也不动了（点了「立即更新」后拖动窗口就可能碰上）。
+/// 在主线程上调，问窗口的事当场就做了，和插件的事件处理一个接一个，不会互相等（正常退出时插件也是在主线程上记的）
+fn save_window_state_on_main_thread(app: &AppHandle) {
+    let (tx, rx) = mpsc::channel();
+    let handle = app.clone();
+    let queued = app.run_on_main_thread(move || {
+        let _ = handle.save_window_state(window_state_flags());
+        let _ = tx.send(());
+    });
+    // 主线程一直没空（不该有）时不再等，照常运行安装程序：窗口状态没记下，下次打开时是上次正常退出时的大小位置
+    if queued.is_ok() {
+        let _ = rx.recv_timeout(SAVE_WINDOW_STATE_WAIT);
+    }
+}
+
+/// 更新退出前在主线程上记窗口状态最多等多久（平时几毫秒）
+const SAVE_WINDOW_STATE_WAIT: Duration = Duration::from_secs(5);
 
 #[tauri::command]
 fn get_update_status(updates: State<'_, Updates>) -> UpdateStatus {

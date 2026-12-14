@@ -6,11 +6,15 @@
 // 问的时候又检查到了更新的版本，「仍然更新」装的仍是下载好的；
 // 「立即更新」时先保存打开着的待办，运行安装程序后软件退出；再打开时提示装好了没有（开机自启只在托盘里时也显示主窗口）；
 // 关掉自动检查后启动时不检查
-import { existsSync, readFileSync } from "node:fs";
-import { runningPids } from "../lib/app.mjs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { IDENTIFIER, runningPids } from "../lib/app.mjs";
 import { appVersion, ARGS_FILE, MARKER, resetUpdateTraces, startUpdateServer, writeMarker } from "../lib/updater.mjs";
 
 export const title = "自动更新";
+
+/** 记住窗口状态的插件记窗口大小位置的文件，在这台电脑上的配置目录里 */
+const WINDOW_STATE = join(process.env.APPDATA ?? "", IDENTIFIER, ".window-state.json");
 
 // 用软件的默认值（打开自动检查更新）；测试数据里默认关着，别的套件不检查
 export const settings = { autoUpdate: undefined };
@@ -191,12 +195,17 @@ export default async function (t) {
     await m().ev(`const v = view(); v.focus(); v.dispatch({ changes: { from: v.state.doc.length, insert: "更新前没存的一行\\n" } }); await sleep(200); return 1`);
     await m().invoke("check_update");
     check("又发布了更新的版本：再提示", !!(await t.until(async () => (await notice()).includes("发现新版本 99.1.0"))));
+    // 运行安装程序后软件直接结束（不经正常退出），窗口的大小位置只能在那之前记（在主线程上记，见 lib.rs 的
+    // save_window_state_on_main_thread）：先删掉文件，看是不是记下了
+    rmSync(WINDOW_STATE, { force: true });
     // 点了以后程序很快就退出：不等页面回话
     await m().ev(`const e = await waitFor(() => document.querySelector(".update-now")); setTimeout(() => e?.click(), 50); return !!e`);
     const exited = await t.until(() => runningPids().length === 0, 20000);
     const args = await installerArgs();
     check("「立即更新」：下载、验过签名后运行安装程序（被动模式、按更新安装），软件退出",
       exited && / \/P\b/.test(args) && args.includes("/UPDATE"), { exited, args });
+    const windowState = existsSync(WINDOW_STATE) ? JSON.parse(readFileSync(WINDOW_STATE, "utf8")) : null;
+    check("运行安装程序前记下了主窗口的大小位置", !!windowState?.main, windowState);
     check("更新前保存了打开着的待办里没存的修改", t.read("工作/日常/D.md").includes("更新前没存的一行"));
     const marker = existsSync(MARKER) ? JSON.parse(readFileSync(MARKER, "utf8")) : null;
     check("运行安装程序前记下了从哪个版本更新到哪个版本", marker?.from === current && marker?.to === "99.1.0", marker);
