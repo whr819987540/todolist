@@ -28,20 +28,59 @@ function fencedCodeAt(state: EditorState, pos: number): SyntaxNode | null {
 }
 
 /**
- * 代码块开头那一行 ``` 前面的原文（lead：引用的 >、列表符号、缩进），和代码块里的行、结尾的 ```、代码块下面新的一行
- * 用的前缀（cont：同一行上的列表符号换成同样宽的空格，引用的 > 照抄），这样才仍在引用、列表项里
+ * node（代码块、引用、列表项）开头那一行上 end 前面的原文（lead：引用的 >、列表符号、缩进），和 node 里别的行用的前缀
+ * （cont：这一行上 node 自己和外层列表项的列表符号换成同样宽的空格，引用的 > 照抄），这样别的行才仍在引用、列表项里
  */
-export function fencePrefix(state: EditorState, block: SyntaxNode): { lead: string; cont: string } {
-  const line = state.doc.lineAt(block.from);
-  const lead = state.doc.sliceString(line.from, block.from);
+export function containerPrefix(state: EditorState, node: SyntaxNode, end: number): { lead: string; cont: string } {
+  const line = state.doc.lineAt(node.from);
+  const lead = state.doc.sliceString(line.from, end);
   let cont = lead;
-  for (let p = block.parent; p; p = p.parent) {
+  for (let p: SyntaxNode | null = node; p; p = p.parent) {
     const mark = p.name === "ListItem" ? p.getChild("ListMark") : null;
-    if (mark && mark.from >= line.from) {
+    if (mark && mark.from >= line.from && mark.to <= end) {
       cont = cont.slice(0, mark.from - line.from) + " ".repeat(mark.to - mark.from) + cont.slice(mark.to - line.from);
     }
   }
   return { lead, cont };
+}
+
+/** 代码块开头那一行 ``` 前面的原文（lead），和代码块里的行、结尾的 ```、代码块下面新的一行用的前缀（cont） */
+export const fencePrefix = (state: EditorState, block: SyntaxNode) => containerPrefix(state, block, block.from);
+
+/** CommonMark 的列：制表符跳到下一个 4 的倍数 */
+function columnAt(text: string, index: number): number {
+  let col = 0;
+  for (let i = 0; i < index; i++) col = text[i] === "\t" ? col + 4 - (col % 4) : col + 1;
+  return col;
+}
+
+const isSpace = (ch: string | undefined) => ch === " " || ch === "\t";
+
+/**
+ * text 开头和续行前缀 cont（containerPrefix 的，只有引用的 > 和空白）对上的那一段有多长：> 一个个对上（前面的空白不论
+ * 多少，后面可以有一个空格），最后的空白（列表的缩进）按列数对上。complete 为 false 时没对上：懒续行（少了 >、缩进
+ * 不够，这一行在 Markdown 里仍算在里面，但写进代码块就不算了），length 是对上的那一段；空行算对上
+ */
+export function matchPrefix(text: string, cont: string): { length: number; complete: boolean } {
+  const parts = cont.split(">");
+  let i = 0;
+  for (let k = 0; k < parts.length - 1; k++) {
+    let j = i;
+    while (isSpace(text[j])) j++;
+    if (text[j] !== ">") return { length: j, complete: j === text.length };
+    i = j + 1;
+  }
+  let rest = parts[parts.length - 1];
+  // > 后面的那一个空格可有可无
+  if (parts.length > 1 && isSpace(rest[0])) {
+    if (isSpace(text[i])) i++;
+    rest = rest.slice(1);
+  }
+  const need = columnAt(cont, cont.length) - columnAt(cont, cont.length - rest.length);
+  const start = columnAt(text, i);
+  let j = i;
+  while (isSpace(text[j]) && columnAt(text, j) - start < need) j++;
+  return { length: j, complete: columnAt(text, j) - start >= need || j === text.length };
 }
 
 /** 代码块开头的 ``` 或 ~~~ */

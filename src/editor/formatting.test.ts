@@ -332,12 +332,71 @@ describe("代码块", () => {
     expect(apply("前\n«甲\n乙»\n后", toggleCodeBlock)).toBe("前\n```\n«甲\n乙»\n```\n后");
   });
 
+  it("光标在行首、行末时仍在代码里", () => {
+    expect(apply("|甲", toggleCodeBlock)).toBe("```\n|甲\n```");
+    expect(apply("甲|", toggleCodeBlock)).toBe("```\n甲|\n```");
+    expect(apply("»甲\n乙«", toggleCodeBlock)).toBe("```\n»甲\n乙«\n```");
+  });
+
   it("空行上直接变成空代码块，光标放在里面", () => {
     expect(apply("前\n|\n后", toggleCodeBlock)).toBe("前\n```\n|\n```\n后");
   });
 
   it("带语言的代码块也能去掉", () => {
     expect(apply("```ts\nlet a| = 1;\n```\n后", toggleCodeBlock)).toBe("let a| = 1;\n后");
+  });
+
+  it("引用里：代码块放在引用里，``` 行带上 >", () => {
+    expect(apply("> 一|行", toggleCodeBlock)).toBe("> ```\n> 一|行\n> ```");
+    expect(apply("«> 甲\n> 乙»\n\n后", toggleCodeBlock)).toBe("> ```\n«> 甲\n> 乙»\n> ```\n\n后");
+    // 懒续行（少了 >）写进代码块时补上 >，不然出了引用
+    expect(apply("«> 甲\n乙»", toggleCodeBlock)).toBe("> ```\n«> 甲\n> 乙»\n> ```");
+    expect(apply("> |", toggleCodeBlock)).toBe("> ```\n> |\n> ```");
+  });
+
+  it("列表项里：列表符号留在开头的 ``` 那一行，代码和结尾的 ``` 缩进到列表项的正文", () => {
+    expect(apply("- 一|行\n- 乙", toggleCodeBlock)).toBe("- ```\n  一|行\n  ```\n- 乙");
+    expect(apply("1. 一|行\n2. 乙", toggleCodeBlock)).toBe("1. ```\n   一|行\n   ```\n2. 乙");
+    expect(apply("- 甲\n  - 乙|", toggleCodeBlock)).toBe("- 甲\n  - ```\n    乙|\n    ```");
+    expect(apply("- [ ] 任|务", toggleCodeBlock)).toBe("- ```\n  [ ] 任|务\n  ```");
+    // 列表项里的第二段
+    expect(apply("- 甲\n\n  乙|", toggleCodeBlock)).toBe("- 甲\n\n  ```\n  乙|\n  ```");
+    // 空的列表项
+    expect(apply("- |", toggleCodeBlock)).toBe("- ```\n  |\n  ```");
+  });
+
+  it("引用里的列表、列表里的引用", () => {
+    expect(apply("> - 一|行", toggleCodeBlock)).toBe("> - ```\n>   一|行\n>   ```");
+    expect(apply("- > 一|行", toggleCodeBlock)).toBe("- > ```\n  > 一|行\n  > ```");
+  });
+
+  it("选中的几行不在同一个列表项里时整个包起来（列表也成了代码）", () => {
+    expect(apply("«- 甲\n- 乙»", toggleCodeBlock)).toBe("```\n«- 甲\n- 乙»\n```");
+    expect(apply("«> - 甲\n> - 乙»", toggleCodeBlock)).toBe("> ```\n«> - 甲\n> - 乙»\n> ```");
+  });
+
+  it("再按一次去掉：引用、列表项里的留下 > 和列表符号", () => {
+    expect(apply("> ```\n> 一|行\n> ```", toggleCodeBlock)).toBe("> 一|行");
+    expect(apply("- ```js\n  一|行\n  ```\n- 乙", toggleCodeBlock)).toBe("- 一|行\n- 乙");
+    expect(apply("- ```\n  甲\n  乙|\n  ```", toggleCodeBlock)).toBe("- 甲\n  乙|");
+    expect(apply("- 甲\n  - ```\n    乙|\n    ```", toggleCodeBlock)).toBe("- 甲\n  - 乙|");
+    expect(apply("- ```|\n  ```", toggleCodeBlock)).toBe("- |");
+    // 加上再去掉回到原样
+    for (const doc of ["- 一|行\n- 乙", "> 一|行", "> - 一|行", "1. 一|行"]) {
+      expect(apply(apply(doc, toggleCodeBlock), toggleCodeBlock)).toBe(doc);
+    }
+  });
+
+  it("选中的各行里有完整的代码块时外面用更长的 ````，里面的 ``` 原样是代码", () => {
+    expect(apply("«甲\n```\n代码\n```\n乙»", toggleCodeBlock)).toBe("````\n«甲\n```\n代码\n```\n乙»\n````");
+    // 波浪线代码块里像 ``` 的行也算
+    expect(apply("«前\n~~~\n```\n~~~\n后»", toggleCodeBlock)).toBe("````\n«前\n~~~\n```\n~~~\n后»\n````");
+  });
+
+  it("只选中了代码块的一部分时不做", () => {
+    for (const doc of ["»甲\n```\n代«码\n```", "»甲\n- ```\n  代«码\n  ```", "```\n代«码\n```\n后»"]) {
+      expect(exec(doc, toggleCodeBlock)).toEqual({ handled: true, text: doc });
+    }
   });
 });
 

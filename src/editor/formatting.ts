@@ -9,6 +9,8 @@ import {
 } from "@codemirror/state";
 import type { EditorView } from "@codemirror/view";
 import type { SyntaxNode, Tree } from "@lezer/common";
+import { containerPrefix, fencePrefix, matchPrefix } from "./codeFences";
+import { afterMark } from "./listLayout";
 
 // 编辑快捷键的命令（按键见 editShortcuts.ts）。和 Typora 一样按原文加减 Markdown 标记，
 // 只动选中的部分，别处的写法原样不动；实时渲染和源码模式下都能用。
@@ -465,9 +467,36 @@ function fencedCodeAt(state: EditorState, pos: number): SyntaxNode | null {
   return null;
 }
 
+/** 行首的引用标记、缩进、列表符号（一行里可以套着几个）：看这后面有没有 ``` */
+const LINE_LEAD = /^(?:[ \t]*>[ \t]?)*[ \t]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)*/;
+
 /**
- * 代码块：光标在代码块里时去掉上下的 ``` 两行、留下代码；否则用 ``` 把选中的各行包起来，
- * 空行上直接变成一个空代码块，光标放在里面
+ * 包住 first～last 各行的引用、列表项里最里面的那个（代码块放在它里面），没有时为 null。
+ * 选中的各行不都在同一个里面（如两个列表项）时往外找，都在正文顶层时整个包起来（列表、引用也成了代码）
+ */
+function innerContainer(state: EditorState, first: Line, last: Line): SyntaxNode | null {
+  const end = last.from + last.text.trimEnd().length;
+  for (let n: SyntaxNode | null = tree(state, last.to).resolveInner(first.to, -1); n; n = n.parent) {
+    if ((n.name === "ListItem" || n.name === "Blockquote") && n.to >= end) return n;
+  }
+  return null;
+}
+
+/** 容器（引用、列表项）开头那一行上正文开始的地方：列表符号后面的空白之后，引用的 > 和后面一个空格之后 */
+function containerContent(state: EditorState, node: SyntaxNode): number {
+  if (node.name === "ListItem") {
+    const mark = node.getChild("ListMark");
+    return mark ? afterMark(state, mark) : node.from;
+  }
+  const after = node.from + 1;
+  return /[ \t]/.test(state.sliceDoc(after, after + 1)) ? after + 1 : after;
+}
+
+/**
+ * 代码块（Ctrl+Shift+K）：光标在代码块里时去掉上下的 ``` 两行、留下代码；否则用 ``` 把选中的各行包起来，
+ * 空行上直接变成一个空代码块，光标放在里面。在引用、列表项里时代码块放在里面：``` 行和代码行带上引用的 >、
+ * 列表的缩进，列表项的第一行变成代码时列表符号留在开头的 ``` 那一行（去掉时代码的第一行接回列表符号后面）。
+ * 选中的各行里有完整的代码块时外面用更长的 ````；只选中了代码块的一部分时不做，包起来会把它拆坏
  */
 export const toggleCodeBlock = (view: EditorView): boolean => {
   const { state } = view;
@@ -479,40 +508,121 @@ export const toggleCodeBlock = (view: EditorView): boolean => {
     const marks = block.getChildren("CodeMark");
     const closeLine = marks.length > 1 ? doc.lineAt(marks[marks.length - 1].from) : null;
     const close = closeLine && closeLine.number > open.number ? closeLine : null;
-    const changes: ChangeSpec[] =
-      close && close.number === open.number + 1
-        ? [{ from: open.from, to: close.to }]
-        : [
-            { from: open.from, to: Math.min(open.to + 1, doc.length) },
+    const { lead, cont } = fencePrefix(state, block);
+    // 代码的第一行（没有代码时为 null）
+    const codeEnd = close ? close.number - 1 : doc.lineAt(block.to).number;
+    const firstCode = codeEnd > open.number ? doc.line(open.number + 1) : null;
+    let changes: ChangeSpec[];
+    if (lead !== cont) {
+      // 列表符号在开头的 ``` 那一行：列表符号留下，代码的第一行接到它后面
+      changes = firstCode
+        ? [
+            { from: block.from, to: firstCode.from + matchPrefix(firstCode.text, cont).length },
             ...(close ? [{ from: close.from - 1, to: close.to }] : []),
-          ];
+          ]
+        : [{ from: block.from, to: close ? close.to : open.to }];
+    } else {
+      changes =
+        close && !firstCode
+          ? [{ from: open.from, to: close.to }]
+          : [
+              { from: open.from, to: Math.min(open.to + 1, doc.length) },
+              ...(close ? [{ from: close.from - 1, to: close.to }] : []),
+            ];
+    }
     dispatchChanges(view, changes);
     return true;
   }
   const main = state.selection.main;
   const first = doc.lineAt(main.from);
   const last = doc.lineAt(main.to > main.from && doc.lineAt(main.to).from === main.to ? main.to - 1 : main.to);
-  const indent = /^[ \t]*/.exec(first.text)![0];
-  if (first.number === last.number && !first.text.trim()) {
-    const insert = `${indent}\`\`\`\n${indent}\n${indent}\`\`\``;
+
+  // 只选中了代码块的一部分时不做；完整的代码块（或像 ``` 行的代码）在里面时外面的 ``` 要比里面的长，才不会被它关掉
+  let partial = false;
+  tree(state, last.to).iterate({
+    from: first.from,
+    to: last.to,
+    enter: (n) => {
+      if (n.name !== "FencedCode" && n.name !== "CodeBlock") return;
+      if (n.from < first.from || n.to > last.to) partial = true;
+      return false;
+    },
+  });
+  if (partial) return true;
+  let longest = 0;
+  for (let n = first.number; n <= last.number; n++) {
+    const text = doc.line(n).text;
+    const run = /^`*/.exec(text.slice(LINE_LEAD.exec(text)![0].length))![0].length;
+    longest = Math.max(longest, run);
+  }
+  const fence = "`".repeat(Math.max(3, longest + 1));
+  /** 选区跟着原来的文字走：开头的 ``` 插在它前面，结尾的插在它后面（光标在最后一行末尾时也留在代码里） */
+  const keepSelection = (set: ChangeSet) => {
+    const map = (pos: number) => set.mapPos(pos, pos === last.to ? -1 : 1);
+    return EditorSelection.create([EditorSelection.range(map(main.anchor), map(main.head))]);
+  };
+
+  const container = innerContainer(state, first, last);
+  if (!container) {
+    const indent = /^[ \t]*/.exec(first.text)![0];
+    if (first.number === last.number && !first.text.trim()) {
+      const insert = `${indent}${fence}\n${indent}\n${indent}${fence}`;
+      view.dispatch({
+        changes: { from: first.from, to: first.to, insert },
+        selection: EditorSelection.cursor(first.from + indent.length * 2 + fence.length + 1),
+        scrollIntoView: true,
+        userEvent: "input",
+      });
+      return true;
+    }
+    const set = state.changes([
+      { from: first.from, insert: `${indent}${fence}\n` },
+      { from: last.to, insert: `\n${indent}${fence}` },
+    ]);
+    view.dispatch({ changes: set, selection: keepSelection(set), scrollIntoView: true, userEvent: "input" });
+    return true;
+  }
+
+  // 放在引用、列表项里：lead 是它开头那一行正文之前的原文，cont 是代码块里的行用的前缀
+  const content = containerContent(state, container);
+  const startLine = doc.lineAt(container.from);
+  let { lead, cont } = containerPrefix(state, container, content);
+  const leadLength = lead.length;
+  if (container.name === "ListItem" && !/[ \t]$/.test(lead)) {
+    // 只有列表符号（"-"）：``` 和符号之间要有空格
+    lead += " ";
+    cont += " ";
+  }
+  /** 这一行里容器前缀的长度；startLine 上是 lead */
+  const prefixOf = (l: Line) => (l.number === startLine.number ? Math.min(leadLength, l.length) : matchPrefix(l.text, cont).length);
+  if (first.number === last.number && !first.text.slice(prefixOf(first)).trim()) {
+    const head = first.number === startLine.number ? lead : cont;
+    const insert = `${head}${fence}\n${cont}\n${cont}${fence}`;
     view.dispatch({
       changes: { from: first.from, to: first.to, insert },
-      selection: EditorSelection.cursor(first.from + indent.length * 2 + 4),
+      selection: EditorSelection.cursor(first.from + head.length + fence.length + 1 + cont.length),
       scrollIntoView: true,
       userEvent: "input",
     });
     return true;
   }
-  const set = state.changes([
-    { from: first.from, insert: `${indent}\`\`\`\n` },
-    { from: last.to, insert: `\n${indent}\`\`\`` },
-  ]);
-  view.dispatch({
-    changes: set,
-    selection: EditorSelection.create([mapInside(main, set)]),
-    scrollIntoView: true,
-    userEvent: "input",
-  });
+  const changes: ChangeSpec[] = [];
+  for (let n = first.number; n <= last.number; n++) {
+    const l = doc.line(n);
+    if (n === startLine.number) {
+      // 列表项的第一行：列表符号挪到开头的 ``` 那一行，这一行换成同样宽的空格
+      if (lead !== cont) changes.push({ from: l.from, to: l.from + leadLength, insert: `${lead}${fence}\n${cont}` });
+      else changes.push({ from: l.from, insert: `${cont}${fence}\n` });
+      continue;
+    }
+    if (n === first.number) changes.push({ from: l.from, insert: `${cont}${fence}\n` });
+    // 懒续行（少了 >、缩进不够）写进代码块就不算在引用、列表项里了：补上
+    const m = matchPrefix(l.text, cont);
+    if (!m.complete) changes.push({ from: l.from, to: l.from + m.length, insert: cont });
+  }
+  changes.push({ from: last.to, insert: `\n${cont}${fence}` });
+  const set = state.changes(changes);
+  view.dispatch({ changes: set, selection: keepSelection(set), scrollIntoView: true, userEvent: "input" });
   return true;
 };
 
