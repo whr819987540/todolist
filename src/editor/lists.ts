@@ -4,6 +4,7 @@ import { type ChangeSpec, EditorSelection, type EditorState } from "@codemirror/
 import { type Command, type EditorView, keymap } from "@codemirror/view";
 import type { SyntaxNode, Tree } from "@lezer/common";
 import { selectedLines } from "./formatting";
+import { columnAt } from "./listLayout";
 
 // 列表缩进（同 Typora）：光标（选区）在列表项里时，Tab / Ctrl+] 把这一项连同它的子项缩进成上一项的子项，
 // Shift+Tab / Ctrl+[ 提到上一级；有序列表跟着重新编号。不在列表里时 Tab 仍是插入两个空格。
@@ -40,10 +41,14 @@ function siblingItem(item: SyntaxNode, dir: 1 | -1): SyntaxNode | null {
   return s;
 }
 
-/** 列表符号所在的列（从行首算，含引用标记） */
+// 下面说的「列」都按 Markdown 的解析算（listLayout 的 columnAt）：从行首（含引用标记）数，制表符跳到下一个 4 的倍数，
+// 用制表符缩进的列表才对得上
+
+/** 列表符号所在的列 */
 function markCol(state: EditorState, item: SyntaxNode): number {
   const from = item.getChild("ListMark")?.from ?? item.from;
-  return from - state.doc.lineAt(from).from;
+  const line = state.doc.lineAt(from);
+  return columnAt(line.text, from - line.from);
 }
 
 /** 子项的列表符号要对齐到的列：列表符号后面正文开始的地方 */
@@ -51,11 +56,35 @@ function contentCol(state: EditorState, item: SyntaxNode): number {
   const mark = item.getChild("ListMark");
   if (!mark) return markCol(state, item) + 2;
   const line = state.doc.lineAt(mark.from);
-  const after = line.text.slice(mark.to - line.from);
-  const spaces = /^ */.exec(after)![0].length;
-  // 符号后面空了 5 格以上时正文算缩进代码，子项只要比符号多一格
-  const gap = spaces >= 1 && spaces <= 4 && after.length > spaces ? spaces : 1;
-  return mark.to - line.from + gap;
+  const at = mark.to - line.from;
+  const space = /^[ \t]*/.exec(line.text.slice(at))![0].length;
+  const end = columnAt(line.text, at);
+  const start = columnAt(line.text, at + space);
+  // 符号后面空了 5 列以上时正文算缩进代码、没有正文时，子项只要比符号多一列（同 Markdown 的解析）
+  return start - end >= 5 || at + space === line.text.length ? end + 1 : start;
+}
+
+/** 行首引用标记后面的缩进 */
+function leadingSpace(text: string): string {
+  return /^[ \t]*/.exec(text.slice(quoteLength(text)))![0];
+}
+
+/**
+ * 把这一行引用标记后面的缩进改到 want 列：留下原来的缩进里不超过 want 列的那一段，不够的补上；
+ * tabs 为 true（列表用制表符缩进）时在制表位上用制表符补，别处用空格
+ */
+function reindent(text: string, want: number, tabs: boolean): { from: number; to: number; insert: string } {
+  const q = quoteLength(text);
+  const end = q + leadingSpace(text).length;
+  let keep = end;
+  while (keep > q && columnAt(text, keep) > want) keep--;
+  let col = columnAt(text, keep);
+  let insert = "";
+  if (tabs && col % 4 === 0) {
+    for (; col + 4 <= want; col += 4) insert += "\t";
+  }
+  insert += " ".repeat(Math.max(0, want - col));
+  return { from: keep, to: end, insert };
 }
 
 /** 有序列表项的序号 */
@@ -159,30 +188,48 @@ export function indentListItems(view: EditorView, dir: 1 | -1): boolean {
     .sort((a, b) => a.from - b.from);
   const first = tops[0];
   const last = tops[tops.length - 1];
+  const firstLine = doc.lineAt(first.from);
 
+  const lastLine = doc.lineAt(last.to);
+  const tabbed = (line: { text: string }) => leadingSpace(line.text).includes("\t");
+  // 用制表符缩进的列表（移动的这几行、要对齐的那一项行首的缩进里有制表符）照样用制表符缩进
+  let tabs = false;
+  for (let n = firstLine.number; n <= lastLine.number && !tabs; n++) tabs = tabbed(doc.line(n));
   let target: number;
   if (dir > 0) {
     const prev = siblingItem(first, -1);
     if (!prev) return true;
-    target = contentCol(state, prev);
+    // 上一项已经有子列表时接在它后面，和它的项对齐；没有时对齐到上一项的正文
+    const sub = prev.lastChild?.name === "BulletList" || prev.lastChild?.name === "OrderedList" ? prev.lastChild : null;
+    const sibling = sub?.getChildren("ListItem").pop();
+    if (sibling) {
+      target = markCol(state, sibling);
+      tabs ||= tabbed(doc.lineAt(sibling.from));
+    } else {
+      target = contentCol(state, prev);
+      tabs ||= tabbed(doc.lineAt(prev.from));
+      // 用制表符时对齐到下一个制表位：仍在上一项的正文里（不到正文再往右 4 列，不会变成缩进代码）
+      if (tabs) target += (4 - (target % 4)) % 4;
+    }
   } else {
     const parent = first.parent?.parent;
-    target = parent?.name === "ListItem" ? markCol(state, parent) : quoteLength(doc.lineAt(first.from).text);
+    target =
+      parent?.name === "ListItem" ? markCol(state, parent) : columnAt(firstLine.text, quoteLength(firstLine.text));
   }
   const delta = target - markCol(state, first);
   if (delta === 0 || (delta > 0) !== (dir > 0)) return true;
 
+  // 各行（连同子项、续行）一起移 delta 列；提到上一级时缩进不够的移到头为止
   const changes: ChangeSpec[] = [];
-  for (let n = doc.lineAt(first.from).number; n <= doc.lineAt(last.to).number; n++) {
+  for (let n = firstLine.number; n <= lastLine.number; n++) {
     const line = doc.line(n);
     if (contentStart(line.text) == null) continue;
-    const at = line.from + quoteLength(line.text);
-    if (delta > 0) {
-      changes.push({ from: at, insert: " ".repeat(delta) });
-    } else {
-      const remove = Math.min(/^ */.exec(doc.sliceString(at, line.to))![0].length, -delta);
-      if (remove) changes.push({ from: at, to: at + remove });
-    }
+    const q = quoteLength(line.text);
+    const end = columnAt(line.text, q + leadingSpace(line.text).length);
+    const want = Math.max(columnAt(line.text, q), end + delta);
+    if (want === end) continue;
+    const c = reindent(line.text, want, tabs);
+    changes.push({ from: line.from + c.from, to: line.from + c.to, insert: c.insert });
   }
   const moved = state.changes(changes);
 

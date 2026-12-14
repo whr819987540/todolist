@@ -26,6 +26,10 @@ describe("列表项缩进（Tab / Ctrl+]）", () => {
     expect(apply("1. 甲\n2. 乙|", tab)).toBe("1. 甲\n   1. 乙|");
   });
 
+  it("上一项已经有子列表时接在它后面，和它的项对齐", () => {
+    expect(apply("- 甲\n    - 子\n- 乙|", tab)).toBe("- 甲\n    - 子\n    - 乙|");
+  });
+
   it("列表的第一项不能再缩进（不插入空格）", () => {
     const r = exec("- 甲|\n- 乙", tab);
     expect(r.text).toBe("- 甲|\n- 乙");
@@ -59,6 +63,56 @@ describe("列表项提到上一级（Shift+Tab / Ctrl+[）", () => {
   it("引用里的列表", () => {
     expect(apply("> - 甲\n> - 乙|", tab)).toBe("> - 甲\n>   - 乙|");
     expect(apply("> - 甲\n>   - 乙|", outdent)).toBe("> - 甲\n> - 乙|");
+  });
+});
+
+describe("用制表符缩进的列表", () => {
+  /** 每个列表项套在几层列表项里（0 是最外层），按 Markdown 的解析 */
+  const depths = (doc: string) => {
+    const state = makeState(doc);
+    const out: number[] = [];
+    ensureSyntaxTree(state, state.doc.length, 5000)!.iterate({
+      enter: (n) => {
+        if (n.name !== "ListItem") return;
+        let d = 0;
+        for (let p = n.node.parent; p; p = p.parent) if (p.name === "ListItem") d++;
+        out.push(d);
+      },
+    });
+    return out;
+  };
+
+  it("提到上一级：去掉一个制表符，不塞空格", () => {
+    expect(apply("- 甲\n\t- 乙|", outdent)).toBe("- 甲\n- 乙|");
+    expect(apply("- 甲\n\t- 乙|\n- 丙", outdent)).toBe("- 甲\n- 乙|\n- 丙");
+    expect(apply("- 甲\n\t- 乙|\n\t\t- 乙的子项", outdent)).toBe("- 甲\n- 乙|\n\t- 乙的子项");
+    expect(apply("- 甲\n\t- 乙\n\t\t- 丙|", outdent)).toBe("- 甲\n\t- 乙\n\t- 丙|");
+  });
+
+  it("缩进：用制表符缩进成上一项的子项，不在制表符前面塞空格", () => {
+    const r = apply("- 甲\n\t- 乙\n\t- 丙|", tab);
+    expect(r).toBe("- 甲\n\t- 乙\n\t\t- 丙|");
+    expect(depths(r.replace("|", ""))).toEqual([0, 1, 2]);
+    expect(apply("- 根\n\t- 甲\n\t- 乙|", tab)).toBe("- 根\n\t- 甲\n\t\t- 乙|");
+    // 上一项用制表符缩进时，这一项也用制表符
+    expect(apply("- 甲\n\t- 乙\n- 丙|", tab)).toBe("- 甲\n\t- 乙\n\t- 丙|");
+  });
+
+  it("列表符号后面是制表符：对齐到制表符后面的正文，缩进后确实成了子项，提回来还原", () => {
+    const once = apply("-\t甲\n-\t乙|", tab);
+    expect(depths(once.replace("|", ""))).toEqual([0, 1]);
+    expect(apply(once, outdent)).toBe("-\t甲\n-\t乙|");
+  });
+
+  it("引用里用制表符缩进的列表", () => {
+    expect(apply("> - 甲\n> \t- 乙|", outdent)).toBe("> - 甲\n> - 乙|");
+  });
+
+  it("缩进后再提上来回到原样", () => {
+    for (const doc of ["- 甲\n\t- 乙\n\t- 丙|", "- 甲\n\t- 乙|\n\t\t- 乙的子项"]) {
+      expect(apply(apply(doc, outdent), tab)).toBe(doc);
+    }
+    expect(apply(apply("- 甲\n\t- 乙\n\t- 丙|", tab), outdent)).toBe("- 甲\n\t- 乙\n\t- 丙|");
   });
 });
 

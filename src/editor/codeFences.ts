@@ -2,6 +2,7 @@ import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
 import { EditorSelection, type EditorState, type Line, type TransactionSpec } from "@codemirror/state";
 import { type Command, type EditorView, keymap } from "@codemirror/view";
 import type { SyntaxNode } from "@lezer/common";
+import { columnAt } from "./listLayout";
 
 // 围栏代码块（``` 或 ~~~）里回车只会换行，没有结尾的 ``` 时后面整篇都算代码。
 // 这里提供跳出代码块的办法（同 Typora）：
@@ -46,13 +47,6 @@ export function containerPrefix(state: EditorState, node: SyntaxNode, end: numbe
 
 /** 代码块开头那一行 ``` 前面的原文（lead），和代码块里的行、结尾的 ```、代码块下面新的一行用的前缀（cont） */
 export const fencePrefix = (state: EditorState, block: SyntaxNode) => containerPrefix(state, block, block.from);
-
-/** CommonMark 的列：制表符跳到下一个 4 的倍数 */
-function columnAt(text: string, index: number): number {
-  let col = 0;
-  for (let i = 0; i < index; i++) col = text[i] === "\t" ? col + 4 - (col % 4) : col + 1;
-  return col;
-}
 
 const isSpace = (ch: string | undefined) => ch === " " || ch === "\t";
 

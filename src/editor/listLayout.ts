@@ -62,7 +62,7 @@ export interface ListLine {
 const LITERAL = new Set(["FencedCode", "CodeBlock", "HTMLBlock"]);
 
 /** CommonMark 的列：制表符跳到下一个 4 的倍数 */
-function columnAt(text: string, index: number): number {
+export function columnAt(text: string, index: number): number {
   let col = 0;
   for (let i = 0; i < index; i++) col = text[i] === "\t" ? col + 4 - (col % 4) : col + 1;
   return col;
