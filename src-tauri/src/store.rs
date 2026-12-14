@@ -948,7 +948,7 @@ impl Store {
     }
 
     /// 同 create_todo_from，但工作区、项目（可以是子项目）不在时先建：快速记录，和离开一条待办时存不上、
-    /// 原来的项目也不在了，另存到快速记录存到的项目里时用
+    /// 原来的项目也不在了，另存到快速记录存到的项目里时用。存到哪里见 resolve_place
     pub fn create_todo_creating_project(
         &self,
         ws: &str,
@@ -957,18 +957,41 @@ impl Store {
         content: &str,
         from: Option<&TodoRef>,
     ) -> Result<TodoSummary> {
-        let ws = normalize_name(ws, "工作区")?;
-        let project = normalize_project_path(project)?;
-        {
+        let (ws, project) = {
             let _g = self.guard();
+            let (ws, project) = self.resolve_place_locked(ws, project)?;
             let dir = project.split(PROJECT_SEP).fold(self.root.join(&ws), |d, p| d.join(p));
             if !dir.is_dir() {
                 check_new_folder(&dir, &place_label(&ws, Some(&project)))?;
                 self.create_project_dirs(&dir)
                     .map_err(|e| format!("创建项目「{}」失败：{e}", project_label(&project)))?;
             }
-        }
+            (ws, project)
+        };
         self.create_todo_from(&ws, &project, title, content, from)
+    }
+
+    /// 快速记录（和另存到快速记录存到的项目）存到工作区 ws 的项目 project 时，磁盘上用的名字：从工作区往下一级级看，
+    /// 已经有这个名字（一字不差）的文件夹的照原样用——外部建的名字可能不合新建时的规则（超过 64 个字、以空格开头等），
+    /// 照样能存，不按规整后的名字另建一个；没有的按新建的规则规整（去掉首尾空白）、检查，不合规的报错。
+    /// 返回（工作区，项目路径）
+    pub fn resolve_place(&self, ws: &str, project: &str) -> Result<(String, String)> {
+        let _g = self.guard();
+        self.resolve_place_locked(ws, project)
+    }
+
+    fn resolve_place_locked(&self, ws: &str, project: &str) -> Result<(String, String)> {
+        let mut dir = self.root.clone();
+        let mut names = Vec::new();
+        for (i, raw) in std::iter::once(ws).chain(project.split(PROJECT_SEP)).enumerate() {
+            // 不直接看 dir.join(raw) 在不在：Windows 上会去掉末尾的空格和点、不分大小写，「灵感 」会当成「灵感」
+            let existing = list_subdirs(&dir).is_ok_and(|subs| subs.iter().any(|(name, _)| name == raw));
+            let name = if existing { raw.to_string() } else { normalize_name(raw, if i == 0 { "工作区" } else { "项目" })? };
+            dir.push(&name);
+            names.push(name);
+        }
+        let ws = names.remove(0);
+        Ok((ws, names.join(&PROJECT_SEP.to_string())))
     }
 
     pub fn read_todo(&self, ws: &str, project: &str, id: &str) -> Result<TodoDetail> {
@@ -3170,12 +3193,6 @@ fn place_label(ws: &str, project: Option<&str>) -> String {
         Some(p) => format!("{ws} / {}", project_label(p)),
         None => ws.to_string(),
     }
-}
-
-/// 新建、设置（快速记录存到哪里）时的严格校验：每一级按 normalize_name，返回规整后的路径
-pub fn normalize_project_path(raw: &str) -> Result<String> {
-    let parts = raw.split(PROJECT_SEP).map(|p| normalize_name(p, "项目")).collect::<Result<Vec<_>>>()?;
-    Ok(parts.join(&PROJECT_SEP.to_string()))
 }
 
 // ---------------------------------------------------------------------------
@@ -5757,6 +5774,40 @@ mod tests {
         assert_eq!(split_quick_note("  \n \n"), ("".into(), "".into()));
         let long = "字".repeat(MAX_TITLE_CHARS + 1);
         assert_eq!(split_quick_note(&format!("{long}\n第二行")), ("".into(), format!("{long}\n第二行")));
+    }
+
+    /// docs/requirements.md「快速记录」：外部（资源管理器里）建的工作区、项目，名字不合新建时的规则（超过 64 个字、
+    /// 以空格开头）也照原样存进去，不按规整后的名字另建一个、也不报名字不合规；不在的那几级才按新建的规则建
+    #[test]
+    fn quick_capture_into_existing_projects_keeps_their_names() {
+        let (_tmp, s) = store("quick-existing");
+        let long = "长".repeat(70);
+        fs::create_dir_all(s.root().join("收件箱").join(&long)).unwrap();
+        fs::create_dir_all(s.root().join(" 外部").join(" 灵感")).unwrap();
+        assert_eq!(s.resolve_place("收件箱", &long).unwrap(), ("收件箱".to_string(), long.clone()));
+        let t = s.quick_capture("收件箱", &long, "记一下\n内容").unwrap();
+        assert_eq!(s.read_todo("收件箱", &long, &t.id).unwrap().content, "内容");
+        assert_eq!(s.resolve_place(" 外部", " 灵感").unwrap(), (" 外部".to_string(), " 灵感".to_string()));
+        let t = s.quick_capture(" 外部", " 灵感", "以空格开头的").unwrap();
+        assert!(s.read_todo(" 外部", " 灵感", &t.id).is_ok());
+        assert!(!s.root().join("外部").exists() && !s.root().join(" 外部").join("灵感").exists());
+        // 离开待办时存不上、另存到快速记录存到的项目也是
+        let t = s.create_todo_creating_project(" 外部", " 灵感", "另存的", "x", None).unwrap();
+        assert!(s.read_todo(" 外部", " 灵感", &t.id).is_ok());
+        // 已有的工作区、项目下面新建：已有的几级照原样，新建的按新建的规则（去掉首尾空白，名字不合规的不建）
+        assert_eq!(s.resolve_place(" 外部", " 新的 / 子 ").unwrap(), (" 外部".to_string(), "新的/子".to_string()));
+        let t = s.quick_capture(" 外部", " 新的 / 子 ", "x").unwrap();
+        assert!(s.read_todo(" 外部", "新的/子", &t.id).is_ok());
+        let t = s.quick_capture("收件箱", &format!("{long}/子项目"), "x").unwrap();
+        assert!(s.read_todo("收件箱", &format!("{long}/子项目"), &t.id).is_ok());
+        assert!(s.quick_capture(" 外部", &"新".repeat(65), "x").unwrap_err().contains("64"));
+        assert!(s.quick_capture("没有的工作区", &long, "x").unwrap_err().contains("64"));
+        assert!(!s.root().join("没有的工作区").exists());
+        // 名字只差首尾的空白、不是同一个的不算已有的
+        assert_eq!(s.resolve_place("收件箱 ", " 灵感").unwrap(), ("收件箱".to_string(), "灵感".to_string()));
+        // 点开头的文件夹不是工作区、项目
+        fs::create_dir_all(s.root().join(".recycle").join("x")).unwrap();
+        assert!(s.resolve_place(".recycle", "x").is_err());
     }
 
     #[test]

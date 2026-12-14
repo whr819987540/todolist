@@ -667,12 +667,10 @@ async fn quick_capture(
     target: QuickTarget,
     open: bool,
 ) -> Cmd<TodoSummary> {
-    let todo = store.quick_capture(&target.workspace, &target.project, &text)?;
-    // 存成功了，名字都合法；在主窗口里打开时用规整过（去掉首尾空白）的
-    let target = QuickTarget {
-        workspace: store::normalize_name(&target.workspace, "工作区")?,
-        project: store::normalize_project_path(&target.project)?,
-    };
+    // 存到磁盘上的哪里：已有的工作区、项目照原样（外部建的名字可能不合新建时的规则），没有的规整过（去掉首尾空白）；
+    // 在主窗口里打开时用它。存好之后不能再拿新建的规则检查名字：已经存上了还报错，用户再按一次 Enter 就存了两份
+    let (workspace, project) = store.resolve_place(&target.workspace, &target.project)?;
+    let todo = store.quick_capture(&workspace, &project, &text)?;
     hide_quick_capture(app.clone());
     let _ = app.emit_to("main", "data-changed", ());
     if open {
@@ -680,7 +678,7 @@ async fn quick_capture(
         let _ = app.emit_to(
             "main",
             "open-todo",
-            OpenTodo { workspace: target.workspace, project: target.project, todo_id: todo.id.clone() },
+            OpenTodo { workspace, project, todo_id: todo.id.clone() },
         );
     }
     Ok(todo)

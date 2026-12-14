@@ -2,7 +2,7 @@
 //!
 //! 工作区只认子目录，这个文件不会被当成工作区。
 
-use crate::store::{atomic_write, normalize_name, normalize_project_path, strip_bom};
+use crate::store::{atomic_write, check_component, strip_bom, PROJECT_SEP};
 use chrono::Local;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
@@ -333,13 +333,19 @@ impl Settings {
         self.auto_backup_dir = self.auto_backup_dir.trim().to_string();
         self.editor_custom_color =
             parse_color(&self.editor_custom_color).unwrap_or_else(|| DEFAULT_CUSTOM_COLOR.into());
+        // 快速记录存到的项目（可以是子项目：「父项目/子项目」，可以有好几级）照原样记着：可以是外部建的、名字不合新建时
+        // 规则的（超过 64 个字、以空格开头），存的时候已有的照原样用、不在的才按新建的规则建（store.rs 的 resolve_place）。
+        // 不可能是工作区、项目文件夹的（空的、只有空白、有不能用的字符、`.` 开头的）用默认的
         let t = &self.quick_capture_target;
-        // 项目可以是子项目（「父项目/子项目」，可以有好几级）
-        self.quick_capture_target = match (normalize_name(&t.workspace, "工作区"), normalize_project_path(&t.project)) {
-            (Ok(workspace), Ok(project)) => QuickTarget { workspace, project },
-            _ => QuickTarget::default(),
-        };
+        if !place_name_ok(&t.workspace) || !t.project.split(PROJECT_SEP).all(place_name_ok) {
+            self.quick_capture_target = QuickTarget::default();
+        }
     }
+}
+
+/// 能不能是工作区、项目文件夹的名字（宽松：只看会不会出错、是不是根本不可能，新建时的规则见 store.rs 的 normalize_name）
+fn place_name_ok(name: &str) -> bool {
+    check_component(name, "").is_ok() && !name.starts_with('.') && !name.trim().is_empty()
 }
 
 /// 两个快捷键是不是同一组按键：不分大小写、修饰键的顺序，`KeyN` 和 `N`、`Digit1` 和 `1` 算一样
@@ -537,7 +543,7 @@ mod tests {
         let tmp = TempRoot::new("quick");
         let store = SettingsStore::load(&tmp.0);
         let mut next = store.get();
-        next.quick_capture_target = QuickTarget { workspace: "工作".into(), project: " 灵感 ".into() };
+        next.quick_capture_target = QuickTarget { workspace: "工作".into(), project: "灵感".into() };
         next.quick_capture_shortcut = None;
         store.save(next).unwrap();
         let s = SettingsStore::load(&tmp.0).get();
@@ -546,7 +552,7 @@ mod tests {
 
         // 可以存到子项目里，好几级的也行
         let mut next = store.get();
-        next.quick_capture_target = QuickTarget { workspace: "工作".into(), project: "需求 / 前端 ".into() };
+        next.quick_capture_target = QuickTarget { workspace: "工作".into(), project: "需求/前端".into() };
         store.save(next).unwrap();
         let s = SettingsStore::load(&tmp.0).get();
         assert_eq!(s.quick_capture_target, QuickTarget { workspace: "工作".into(), project: "需求/前端".into() });
@@ -555,13 +561,33 @@ mod tests {
         store.save(next).unwrap();
         assert_eq!(SettingsStore::load(&tmp.0).get().quick_capture_target.project, "需求/前端/组件");
 
-        // 手改坏的、名字不合法的用默认的，别的设置照常读出来
+        // 外部建的项目名字可能不合新建时的规则（超过 64 个字、以空格开头）：照原样记着，不换回默认的
+        // （存的时候已有的照原样用，不在的才按新建的规则建，见 store.rs 的 resolve_place）
+        let long = "长".repeat(70);
+        for target in [
+            QuickTarget { workspace: "工作".into(), project: long.clone() },
+            QuickTarget { workspace: " 外部".into(), project: format!("需求/ 前端/{long}") },
+            QuickTarget { workspace: long.clone(), project: "快速记录".into() },
+        ] {
+            let mut next = store.get();
+            next.quick_capture_target = target.clone();
+            store.save(next).unwrap();
+            assert_eq!(store.get().quick_capture_target, target);
+            assert_eq!(SettingsStore::load(&tmp.0).get().quick_capture_target, target);
+        }
+
+        // 手改坏的、不可能是文件夹名字的用默认的，别的设置照常读出来
         for bad in [
             r#""收件箱""#,
             r#"{"workspace":"a/b","project":"x"}"#,
             r#"{"workspace":"w"}"#,
             r#"{"workspace":"w","project":"a/../c"}"#,
             r#"{"workspace":"w","project":"a//b"}"#,
+            r#"{"workspace":"w","project":"a/ /b"}"#,
+            r#"{"workspace":"","project":"x"}"#,
+            r#"{"workspace":".recycle","project":"x"}"#,
+            r#"{"workspace":"w","project":"a/.assets"}"#,
+            r#"{"workspace":"w","project":"a\u0007"}"#,
         ] {
             let json = format!(r#"{{"toggleShortcut":"Ctrl+Alt+Y","quickCaptureTarget":{bad}}}"#);
             fs::write(tmp.0.join(SETTINGS_FILE), json).unwrap();
