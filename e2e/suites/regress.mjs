@@ -33,6 +33,27 @@ export default async function (t) {
   await t.sleep(600);
   check("从托盘调回来", main().visible);
 
+  // 用快捷键藏到托盘同点关闭按钮：马上把界面状态写进 .state.json（平时改动后 5 秒才写），藏起来后马上退出、断电也不丢
+  const lastViewWs = () => {
+    try {
+      return JSON.parse(t.read(".state.json")).lastView?.workspace ?? null;
+    } catch {
+      return null;
+    }
+  };
+  await m.enter("生活");
+  const stateBefore = lastViewWs();
+  win.hotkey(toggleKey);
+  const stateWritten = await t.until(() => lastViewWs() === "生活", 1500);
+  const hiddenByKey = main();
+  t.checkForeground(front.fg, "用快捷键藏到托盘时马上写下界面状态（同点关闭按钮）",
+    stateBefore !== "生活" && !hiddenByKey.visible && stateWritten, { stateBefore, hiddenByKey, now: lastViewWs() });
+  if (!main().visible) {
+    win.hotkey(toggleKey);
+    await t.sleep(600);
+  }
+  await m.ev(`document.querySelector(".anticon-home")?.closest("button")?.click(); await sleep(400); return 1`);
+
   // 只认 Ctrl+N 新建、Ctrl+S 保存：多按了 Shift、Alt 的（可以设成别的快捷键，如快速记录默认的 Ctrl+Alt+N）不新建、不保存
   const onHome = await m.ev(`return !!(await waitFor(() => document.querySelector(".ws-card")))`);
   await m.press("Ctrl+Shift+N");

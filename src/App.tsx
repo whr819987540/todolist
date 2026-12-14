@@ -159,7 +159,8 @@ export default function App() {
     [],
   );
 
-  // 点关闭按钮时 Rust 端把窗口藏到托盘，这里阻止默认的销毁窗口并把编辑中的内容写盘（auto save 关着时不写待办）；
+  // 点关闭按钮（按「显示 / 隐藏主窗口」的快捷键藏起来也是，Rust 端的 toggle_main_window 同样发关闭请求）时 Rust 端
+  // 把窗口藏到托盘，这里阻止默认的销毁窗口并把编辑中的内容写盘（auto save 关着时不写待办）；
   // 从托盘「退出」时不论 auto save 开没开都先写盘，再真正退出
   useEffect(() => {
     /**

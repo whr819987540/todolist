@@ -879,14 +879,17 @@ fn on_data_changed(app: &AppHandle, changed: DataChanged) {
     hidden_changes().get_or_insert_with(DataChanged::default).merge(changed);
 }
 
-/// 主窗口在前台时藏到托盘，否则（隐藏、最小化、被其他窗口挡住）调到前台
+/// 主窗口在前台时藏到托盘，否则（隐藏、最小化、被其他窗口挡住）调到前台。
+/// 藏到托盘同点关闭按钮，走同一条路：close 先发 CloseRequested（同点 ✕），run 的 on_window_event 拦下来藏起窗口，
+/// 前端（App.tsx 的 onCloseRequested）马上写盘（界面状态 .state.json，auto save 开着时还有正在编辑的待办）。
+/// 直接 hide 的话前端不知道，界面状态要等改动后 5 秒的定时才写，藏起来后马上退出、断电就丢了
 fn toggle_main_window(app: &AppHandle) {
     let Some(w) = app.get_webview_window("main") else { return };
     let in_front = w.is_visible().unwrap_or(false)
         && !w.is_minimized().unwrap_or(false)
         && w.is_focused().unwrap_or(false);
     if in_front {
-        let _ = w.hide();
+        let _ = w.close();
     } else {
         show_main_window(app);
     }
@@ -2503,7 +2506,8 @@ pub fn run() {
             }
             Ok(())
         })
-        // 点窗口的关闭按钮只隐藏到托盘，真正退出走托盘菜单的「退出」
+        // 点窗口的关闭按钮（和按「显示 / 隐藏主窗口」的快捷键藏起来，见 toggle_main_window）只隐藏到托盘，
+        // 真正退出走托盘菜单的「退出」
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 // 导出 PDF 退回打印对话框时显示出来的窗口直接关掉（见 show_print_dialog）
