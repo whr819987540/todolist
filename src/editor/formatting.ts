@@ -178,29 +178,58 @@ function edgeMarks(node: SyntaxNode): Span[] {
   return out;
 }
 
-/** 同一行里包住 [from, to] 的 <u>…</u> 的两个标签 */
+/** 一行里配成对的 <u>…</u>（不分大小写）：开标签、闭标签在这一行里的位置 */
+function underlinePairs(text: string): { open: number; close: number }[] {
+  const pairs: { open: number; close: number }[] = [];
+  const opened: number[] = [];
+  const tag = /<(\/?)u>/gi;
+  for (let m = tag.exec(text); m; m = tag.exec(text)) {
+    if (!m[1]) opened.push(m.index);
+    else if (opened.length) pairs.push({ open: opened.pop()!, close: m.index });
+  }
+  return pairs;
+}
+
+/** <u>…</u> 的两个标签 */
+const underlineTags = (lineFrom: number, p: { open: number; close: number }): Span[] => [
+  { from: lineFrom + p.open, to: lineFrom + p.open + 3 },
+  { from: lineFrom + p.close, to: lineFrom + p.close + 4 },
+];
+
+/**
+ * 同一行里包住 [from, to] 的 <u>…</u> 的两个标签：选中的正好是配成对的 <u>…</u>，或者在最里面那一对的两个标签之间。
+ * 按配对算：`<u>甲</u> <u>乙</u>` 整个选中时开头的 <u> 和结尾的 </u> 不是一对，不算
+ */
 function underlineAround(state: EditorState, from: number, to: number): Span[] | null {
   const line = state.doc.lineAt(from);
   if (to > line.to) return null;
-  const text = line.text.toLowerCase();
   const a = from - line.from;
   const b = to - line.from;
-  // 选中的正好是 <u>…</u>
-  if (b - a >= 7 && text.startsWith("<u>", a) && text.slice(0, b).endsWith("</u>")) {
-    return [
-      { from, to: from + 3 },
-      { from: to - 4, to },
-    ];
+  const pairs = underlinePairs(line.text);
+  // pairs 按闭标签的先后排，包住选区的几对里先找到的是最里面的
+  const hit = pairs.find((p) => p.open === a && p.close + 4 === b) ?? pairs.find((p) => p.open + 3 <= a && b <= p.close);
+  return hit ? underlineTags(line.from, hit) : null;
+}
+
+/** 整个在 [from, to] 里面的这种格式（加的时候去掉它们的标记，合成一段，不套在一起） */
+function marksInside(state: EditorState, from: number, to: number, node: string | null): Span[] {
+  if (!node) {
+    const line = state.doc.lineAt(from);
+    return underlinePairs(line.text)
+      .filter((p) => line.from + p.open >= from && line.from + p.close + 4 <= to)
+      .flatMap((p) => underlineTags(line.from, p));
   }
-  if (a < 3) return null;
-  const open = text.lastIndexOf("<u>", a - 3);
-  if (open < 0 || text.slice(open + 3, a).includes("</u>")) return null;
-  const close = text.indexOf("</u>", b);
-  if (close < 0 || text.slice(b, close).includes("<u>")) return null;
-  return [
-    { from: line.from + open, to: line.from + open + 3 },
-    { from: line.from + close, to: line.from + close + 4 },
-  ];
+  const out: Span[] = [];
+  tree(state, to).iterate({
+    from,
+    to,
+    enter: (n) => {
+      if (n.name === node && n.from >= from && n.to <= to) out.push(...edgeMarks(n.node));
+      // 行内代码里的 ** 等不是格式
+      if (n.name === "InlineCode") return false;
+    },
+  });
+  return out;
 }
 
 /** [from, to] 在各行上的部分，去掉两头的空白；从行首选起时跳过引用、列表、标题这些块标记 */
@@ -249,11 +278,18 @@ export function toggleInline(view: EditorView, name: InlineStyle): boolean {
     // 跨进代码块时代码块里的行不加、不去
     const segs = segments(state, range.from, range.to).filter(([a, b]) => !touchesCode(state, a, b));
     const found = segs.map(([a, b]) => marksAround(a, b));
+    // 加的时候选中的文字里已有的这种格式去掉标记，和别的文字合成一段（`**甲** **乙**` → `**甲 乙**`）
     const changes: ChangeSpec[] =
       segs.length && found.every((m) => m?.length)
         ? uniqueSpans(found.flatMap((m) => m ?? []))
         : segs.flatMap(([a, b], i) =>
-            found[i]?.length ? [] : [{ from: a, insert: style.open }, { from: b, insert: style.close }],
+            found[i]?.length
+              ? []
+              : [
+                  { from: a, insert: style.open },
+                  ...uniqueSpans(marksInside(state, a, b, style.node)),
+                  { from: b, insert: style.close },
+                ],
           );
     const set = state.changes(changes);
     // 从行首（块标记之前）选起的，两端都放在标记外面，整段选中

@@ -81,6 +81,33 @@ describe("格式：选中的文字都已经是这种格式时去掉", () => {
   });
 });
 
+describe("格式：选中的文字里有几段已经是这种格式（中间隔着别的字）", () => {
+  it("不算都已经是：加上，里面原有的标记去掉，合成一段", () => {
+    expect(apply("«<u>甲</u> <u>乙</u>»", underline)).toBe("<u>«甲 乙»</u>");
+    expect(apply("«**甲** **乙**»", bold)).toBe("**«甲 乙»**");
+    expect(apply("«*甲* 乙»", italic)).toBe("*«甲 乙»*");
+    expect(apply("«~~甲~~和~~乙~~»", strike)).toBe("~~«甲和乙»~~");
+    expect(apply("«`甲` `乙`»", code)).toBe("`«甲 乙»`");
+  });
+
+  it("再按一次整个去掉", () => {
+    expect(apply(apply("«<u>甲</u> <u>乙</u>»", underline), underline)).toBe("«甲 乙»");
+    expect(apply(apply("«**甲** **乙**»", bold), bold)).toBe("«甲 乙»");
+  });
+
+  it("<u> 标签按配对认：前面的 <u> 和后面的 </u> 不是一对时不拿来去掉，标签不会被拆坏", () => {
+    // 选中的从第一对里到第二对里：不都是下划线（中间的空格不是），加上一对，标签仍配得上
+    const once = apply("<u>«甲</u> <u>乙»</u>", underline);
+    expect(once).toBe("<u><u>«甲</u> <u>乙»</u></u>");
+    expect(apply(once, underline)).toBe("<u>«甲</u> <u>乙»</u>");
+  });
+
+  it("光标在套着的 <u> 里：去掉包住它的最里面那一对", () => {
+    expect(apply("<u>甲<u>乙</u>丙|</u>", underline)).toBe("甲<u>乙</u>丙|");
+    expect(apply("<u>甲<u>乙|</u>丙</u>", underline)).toBe("<u>甲乙|丙</u>");
+  });
+});
+
 describe("格式：没选中文字时", () => {
   it("光标不在这种格式里：插入一对标记，光标放在中间", () => {
     expect(apply("买|面包", bold)).toBe("买**|**面包");
