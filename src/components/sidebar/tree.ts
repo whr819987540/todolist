@@ -155,6 +155,21 @@ export function anyVisibleProjectOpen(
 }
 
 /**
+ * 侧栏顶部「全部折叠 / 全部展开」按钮现在做什么：看得见的项目有展开着的时全部折叠（collapse），否则全部展开（expand）。
+ * 搜索时（keyword 不是空的）侧栏不管折叠状态、全部展开着，点了界面也没有变化，返回 null：按钮不能点
+ * （同侧栏里的折叠箭头、双击、键盘，搜索时都不折叠）。参数同 anyVisibleProjectOpen
+ */
+export function collapseAllAction(
+  trees: readonly WorkspaceTree[],
+  collapsedOf: (workspace: string) => Collapsed,
+  hiddenOf: (tree: WorkspaceTree) => ReadonlySet<string>,
+  keyword: string,
+): "collapse" | "expand" | null {
+  if (keyword.trim()) return null;
+  return anyVisibleProjectOpen(trees, collapsedOf, hiddenOf) ? "collapse" : "expand";
+}
+
+/**
  * 右侧显示的内容离开一个要藏起来的项目后，它在侧栏里再显示多久（毫秒）。比 Windows 的双击间隔（默认 500，最长约 900）长：
  * 在它下面的项目里双击时，第一下点击切走后它不会马上消失、让下面的行移到鼠标底下，第二下还落在同一行上
  */

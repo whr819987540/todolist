@@ -25,7 +25,7 @@ import type { Actions } from "../menus";
 import SettingsButton from "../SettingsButton";
 import type { TagActions } from "../workspaceActions";
 import FilterPanel from "./FilterPanel";
-import { anyVisibleProjectOpen, type Collapsed, type Selection, WS_KEY } from "./tree";
+import { collapseAllAction, type Collapsed, type Selection, WS_KEY } from "./tree";
 import WorkspacePicker from "./WorkspacePicker";
 
 const SORT_LABELS: Record<SortKey, string> = {
@@ -77,9 +77,11 @@ export default function SidebarToolbar(props: {
 
   // 看得见的项目有展开着的时是「全部折叠」。点了连藏起来的、折叠着的工作区里的一起折叠 / 展开：关掉隐藏、其中的待办
   // 改回未完成、展开工作区后再显示出来时，它们和别的项目一样折叠着 / 展开着。「全部展开」时折叠着的工作区也展开，
-  // 不然展开了也看不见；「全部折叠」只折叠项目，工作区那一级不动
-  const anyProjectOpen = anyVisibleProjectOpen(trees, collapsedOf, props.hiddenOf);
+  // 不然展开了也看不见；「全部折叠」只折叠项目，工作区那一级不动。搜索时侧栏全部展开着、折叠不了，按钮不能点
+  const collapseAll = collapseAllAction(trees, collapsedOf, props.hiddenOf, keyword);
+  const anyProjectOpen = collapseAll === "collapse";
   const toggleAll = () => {
+    if (!collapseAll) return;
     for (const t of trees)
       setCollapsed(t.name, (c) => {
         const next = { ...c };
@@ -235,12 +237,13 @@ export default function SidebarToolbar(props: {
             />
           </Tooltip>
         </Popover>
-        <Tooltip title={anyProjectOpen ? "全部折叠" : "全部展开"}>
+        <Tooltip title={collapseAll ? (anyProjectOpen ? "全部折叠" : "全部展开") : "搜索时全部展开着，清空搜索后才能折叠"}>
           <Button
             type="text"
             size="small"
             className="collapse-all-btn"
             icon={anyProjectOpen ? <VerticalAlignMiddleOutlined /> : <ColumnHeightOutlined />}
+            disabled={!collapseAll}
             onClick={toggleAll}
           />
         </Tooltip>

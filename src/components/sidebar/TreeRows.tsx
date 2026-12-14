@@ -190,11 +190,14 @@ export const WorkspaceBranch = memo(function WorkspaceBranch(p: {
   const total = countAll(tree);
   const done = countDone(tree);
 
-  // 搜索时忽略折叠状态，把命中项全部展开
+  // 搜索时忽略折叠状态，把命中项全部展开；这时折叠箭头、双击都不折叠（同键盘），免得悄悄改了看不见的折叠状态，
+  // 清空搜索后才冒出来
   const isOpen = (key: string) => !!kw || !collapsed[key];
   const toggle = useCallback(
-    (key: string) => setCollapsed(tree.name, (c) => ({ ...c, [key]: !c[key] })),
-    [setCollapsed, tree.name],
+    (key: string) => {
+      if (!kw) setCollapsed(tree.name, (c) => ({ ...c, [key]: !c[key] }));
+    },
+    [setCollapsed, tree.name, kw],
   );
 
   // 拖动中：只把和某个项目（或它的子项目）有关的传给它，其他项目不必重新渲染

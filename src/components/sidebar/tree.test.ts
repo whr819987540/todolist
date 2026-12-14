@@ -3,6 +3,7 @@ import { NO_FILTER, type TodoFilter } from "../../filter";
 import type { ProjectNode, TodoSummary, WorkspaceTree } from "../../types";
 import {
   anyVisibleProjectOpen,
+  collapseAllAction,
   type Collapsed,
   hiddenByFilter,
   hiddenDoneProjects,
@@ -303,6 +304,16 @@ describe("「全部折叠 / 全部展开」看哪些项目", () => {
     const workAll = folded({ 工作: ["全完成", "没完成", "空的"] });
     expect(anyVisibleProjectOpen([work, life], workAll, hiding())).toBe(true);
     expect(anyVisibleProjectOpen([work, life], folded({ 工作: ["没完成", "空的"], 生活: ["杂事"] }), hiding())).toBe(false);
+  });
+
+  it("按钮：有展开着的是全部折叠，都折叠着是全部展开", () => {
+    expect(collapseAllAction([work], folded({ 工作: ["全完成", "空的"] }), hiding(), "")).toBe("collapse");
+    expect(collapseAllAction([work], othersFolded, hiding(), "  ")).toBe("expand");
+  });
+
+  it("搜索时侧栏全部展开着、折叠不了：按钮不能点（不论折叠状态记着什么）", () => {
+    expect(collapseAllAction([work], folded({ 工作: ["全完成", "空的"] }), hiding({ keyword: "完成" }), "完成")).toBeNull();
+    expect(collapseAllAction([work], othersFolded, hiding({ keyword: "#工作" }), "#工作")).toBeNull();
   });
 });
 

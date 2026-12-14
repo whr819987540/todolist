@@ -5,6 +5,8 @@ export default async function (t) {
   const { main: m, check } = t;
   await m.enter("工作");
   await m.selectAllWorkspaces();
+  // 搜索前侧栏里看不看得见「生活 / 购物 / GBK笔记」（工作区、项目折叠着没有）：搜索时点了折叠箭头，清空搜索后也还是这样
+  const gbkBefore = await m.ev(`return !!(await waitFor(() => row("生活", "购物", "GBK笔记"), 3000))`);
 
   /** 反复 read()，直到 until(结果) 成立（最多等 10 秒），返回最后一次的结果 */
   const poll = async (read, until) => {
@@ -40,6 +42,11 @@ export default async function (t) {
   check("不区分大小写", rows.some((r) => r.sel === "工作/需求/长文档"), rows);
   rows = await search("会议纪要", listed("生活/购物/GBK笔记"));
   check("GBK 编码的正文也能搜到", rows.some((r) => r.sel === "生活/购物/GBK笔记" && r.snippet?.includes("会议纪要")), rows);
+  // 搜索时侧栏全部展开着、折叠不了：「全部折叠 / 全部展开」不能点，点折叠箭头也不折叠（不悄悄改看不见的折叠状态）
+  const folding = await m.ev(`const btn = document.querySelector(".collapse-all-btn");
+    row("生活", "购物").querySelector(".chevron").click(); row("生活").querySelector(".chevron").click(); await sleep(300);
+    return { disabled: btn.disabled, shown: !!row("生活", "购物", "GBK笔记") }`);
+  check("搜索时「全部折叠 / 全部展开」不能点，点折叠箭头也不折叠", folding.disabled && folding.shown, folding);
   // 只按标签找时不查正文：哪个工作区都没有这个标签时直接说没有找到
   rows = await search("#没有这个标签", none("#没有这个标签"));
   const tagNone = await m.ev(`return [...document.querySelectorAll(".sidebar .tree-empty")].map((x) => x.textContent)`);
@@ -48,6 +55,8 @@ export default async function (t) {
   await m.press("Escape");
   const esc = await m.ev(`return { value: document.querySelector(".sidebar input").value, list: !!document.activeElement?.closest(".sidebar") && document.activeElement.tagName !== "INPUT" }`);
   check("搜索框里 Esc 清空搜索，焦点回到左侧列表", esc.value === "" && esc.list, esc);
+  const gbkAfter = await m.ev(`await sleep(300); return { shown: !!row("生活", "购物", "GBK笔记"), btn: !document.querySelector(".collapse-all-btn").disabled }`);
+  check("清空搜索后折叠状态还是搜索前的，「全部折叠 / 全部展开」又能点", gbkAfter.shown === gbkBefore && gbkAfter.btn, { gbkBefore, gbkAfter });
 
   // 在软件里改了正文、保存后按新内容搜
   await m.ev(`return await openTodo("工作", "需求", "B")`);
