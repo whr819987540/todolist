@@ -36,7 +36,7 @@ use tauri_plugin_dialog::{DialogExt, FileDialogBuilder};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tauri_plugin_updater::UpdaterExt;
 use tauri_plugin_window_state::{AppHandleExt, StateFlags, WindowExt};
-use watch::DataChanged;
+use watch::{DataChanged, HeldChanges};
 use webdav::{WebDav, WebDavConfig, WebDavInfo, WebDavStore};
 
 type Cmd<T> = Result<T, String>;
@@ -851,7 +851,8 @@ fn present_main_window(app: &AppHandle) {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
-        if let Some(changed) = hidden_changes().take() {
+        // 先显示、后取（见 HeldChanges::deliver）
+        if let Some(changed) = HIDDEN_CHANGES.take() {
             let _ = app.emit_to("main", "data-changed", changed);
         }
     }
@@ -859,24 +860,18 @@ fn present_main_window(app: &AppHandle) {
 
 // ----- 数据目录在外部变了 -----
 
-/// 主窗口藏在托盘里时数据目录的变化先攒着，显示出来时一起发（show_main_window）
-static HIDDEN_CHANGES: Mutex<Option<DataChanged>> = Mutex::new(None);
-
-fn hidden_changes() -> MutexGuard<'static, Option<DataChanged>> {
-    HIDDEN_CHANGES.lock().unwrap_or_else(|e| e.into_inner())
-}
+/// 主窗口藏在托盘里时数据目录的变化先攒着，显示出来时一起发（present_main_window）
+static HIDDEN_CHANGES: HeldChanges = HeldChanges::new();
 
 /// 监听到数据目录在外部变了（watch.rs 合并过、去掉了软件自己写的）：让主窗口刷新变了的部分（data-changed 带上变了什么）。
-/// 主窗口藏在托盘里时不白白刷新，攒着等显示出来再发（显示出来获得焦点时本来也会刷新，这样没拿到焦点时也不会漏）。
+/// 主窗口藏在托盘里时不白白刷新，攒着等显示出来再发（显示出来获得焦点时本来也会刷新，这样没拿到焦点时也不会漏）；
+/// 问窗口藏没藏和攒起来不是一下做完的，中间正好显示出来的也不会留到下次显示才发（见 HeldChanges::deliver）。
 /// 快速记录小窗不用通知，每次弹出时自己重新列出项目
 fn on_data_changed(app: &AppHandle, changed: DataChanged) {
     let Some(w) = app.get_webview_window("main") else { return };
-    // 不能拿着 HIDDEN_CHANGES 的锁问窗口是否可见：要等主线程回话，主线程上的 show_main_window 可能正等着这把锁
-    if w.is_visible().unwrap_or(true) {
-        let _ = app.emit_to("main", "data-changed", changed);
-        return;
-    }
-    hidden_changes().get_or_insert_with(DataChanged::default).merge(changed);
+    HIDDEN_CHANGES.deliver(changed, || w.is_visible().unwrap_or(true), |c| {
+        let _ = app.emit_to("main", "data-changed", c);
+    });
 }
 
 /// 主窗口在前台时藏到托盘，否则（隐藏、最小化、被其他窗口挡住）调到前台。

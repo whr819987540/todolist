@@ -17,6 +17,7 @@ use serde::Serialize;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// 最后一处变化之后静下来这么久才报
@@ -72,6 +73,43 @@ impl DataChanged {
         if self.all {
             self.paths.clear();
         }
+    }
+}
+
+/// 主窗口藏在托盘里时监听到的变化先攒着，显示出来时一起发（lib.rs 的 on_data_changed、present_main_window），
+/// 不白白刷新藏着的窗口；显示着时直接发
+pub struct HeldChanges(Mutex<Option<DataChanged>>);
+
+impl HeldChanges {
+    pub const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Option<DataChanged>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 监听到一批变化：窗口显示着（shown() 为真）时 send 发出去，藏着时攒起来。
+    /// 不能拿着锁问 shown：要等主线程回话，主线程上显示窗口时（present_main_window）正要拿这把锁。
+    /// 所以攒起来之后再问一次：第一次问完、攒起来之前，窗口正好显示出来、取走了攒着的（那时还没有这一批），
+    /// 这一批就要留到下次显示窗口才发出去了；再问时已经显示着就自己取出来发。显示窗口的那边先显示、后取（take），
+    /// 两边总有一边拿得到
+    pub fn deliver(&self, changed: DataChanged, shown: impl Fn() -> bool, send: impl Fn(DataChanged)) {
+        if shown() {
+            send(changed);
+            return;
+        }
+        self.lock().get_or_insert_with(DataChanged::default).merge(changed);
+        if shown() {
+            if let Some(all) = self.take() {
+                send(all);
+            }
+        }
+    }
+
+    /// 窗口显示出来之后调：取走攒着的
+    pub fn take(&self) -> Option<DataChanged> {
+        self.lock().take()
     }
 }
 
@@ -291,6 +329,47 @@ mod tests {
     }
     fn edited(rel: &str, now: PathState) -> Option<Changed> {
         classify(&rel.split('/').collect::<Vec<_>>(), false, now)
+    }
+
+    fn changed_at(p: &str) -> DataChanged {
+        DataChanged { paths: [p.to_string()].into(), ..Default::default() }
+    }
+
+    /// 主窗口藏着时攒着，显示出来时取走一起发；显示着时直接发
+    #[test]
+    fn held_changes_wait_for_the_window() {
+        let held = HeldChanges::new();
+        let sent = std::cell::RefCell::new(Vec::new());
+        held.deliver(changed_at("工作"), || false, |c| sent.borrow_mut().push(c));
+        held.deliver(changed_at("生活"), || false, |c| sent.borrow_mut().push(c));
+        assert!(sent.borrow().is_empty());
+        let mut both = changed_at("工作");
+        both.merge(changed_at("生活"));
+        assert_eq!(held.take(), Some(both));
+        assert_eq!(held.take(), None);
+        held.deliver(changed_at("学习"), || true, |c| sent.borrow_mut().push(c));
+        assert_eq!(*sent.borrow(), [changed_at("学习")]);
+        assert_eq!(held.take(), None);
+    }
+
+    /// 问窗口时还藏着，攒起来之前窗口正好显示出来、取走了攒着的（那时还没有这一批）：这一批不能留到下次显示窗口才发
+    #[test]
+    fn held_changes_are_not_stranded_when_the_window_shows_meanwhile() {
+        let held = HeldChanges::new();
+        let sent = std::cell::RefCell::new(Vec::new());
+        let visible = std::cell::Cell::new(false);
+        let shown = || {
+            let was = visible.get();
+            if !was {
+                // 显示窗口的那边（present_main_window）：先显示，再取走攒着的
+                visible.set(true);
+                assert_eq!(held.take(), None);
+            }
+            was
+        };
+        held.deliver(changed_at("工作"), shown, |c| sent.borrow_mut().push(c));
+        assert_eq!(*sent.borrow(), [changed_at("工作")]);
+        assert_eq!(held.take(), None);
     }
 
     #[test]
