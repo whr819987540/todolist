@@ -2,6 +2,7 @@ import { App as AntApp, Spin, type InputRef } from "antd";
 import { Fragment, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { api, errMsg } from "../api";
 import { isFiltering, useTodoFilter } from "../filter";
+import { createLoadGate } from "../loadGate";
 import { dataRefreshHeld, useAppEvent, useWindowFocus } from "../hooks";
 import { rangePick, togglePick } from "../picking";
 import { useContentSearch } from "../search";
@@ -270,6 +271,11 @@ export default function WorkspaceView({ initialWorkspace, initialSel, onHome, ha
     writeLastView(sel);
   }, [sel]);
 
+  // 几次重新加载碰在一起（窗口获得焦点、外部修改、F5、新建、移动后）时只用最后发出的那次的结果；发出之后在本地改了
+  // loaded 的（新建待办、删除、保存后的摘要等，见 updateTodos）也不用，重新加载一次（见 loadGate.ts）
+  const [loads] = useState(createLoadGate);
+  // 最新的 reload：上面那种情况重新加载时用（选中的工作区可能已经变了）
+  const reloadRef = useRef<() => Promise<void>>(() => Promise.resolve());
   const reload = useCallback(async () => {
     if (workspaces === restoredList.current && workspaces.length > 1) {
       existing.current ??= api.listWorkspaces().then(
@@ -285,29 +291,36 @@ export default function WorkspaceView({ initialWorkspace, initialSel, onHome, ha
       }
     }
     const generation = stateGeneration();
-    const results = await Promise.all(
-      workspaces.map((ws) =>
-        api.loadWorkspace(ws).then(sortTree, (e) => {
-          // 工作区在外部被删除/改名
-          message.error(errMsg(e));
-          return null;
-        }),
-      ),
-    );
-    // 加载期间选中的工作区又变了：以按新列表的加载为准
-    if (workspacesRef.current !== workspaces) return;
-    const trees = results.filter((t) => t !== null);
-    // 已经不在了（在外部被删除等）的待办关掉标签；加载期间改过名、移动过、开过标签的，读到的可能是之前的样子，等下次
-    if (stateGeneration() === generation)
-      for (const t of trees)
-        pruneTodoTabs(t.name, (project, id) => !!t.projects.find((p) => p.name === project)?.todos.some((x) => x.id === id));
-    if (trees.length === 0) {
-      onHomeRef.current();
-      return;
-    }
-    if (trees.length < workspaces.length) setWorkspaces(trees.map((t) => t.name));
-    setLoaded((before) => reuseTrees(before, trees));
-  }, [workspaces, initialWorkspace, message]);
+    const read = () =>
+      Promise.all(
+        workspaces.map((ws) =>
+          api.loadWorkspace(ws).then(sortTree, (e) => {
+            // 工作区在外部被删除/改名
+            message.error(errMsg(e));
+            return null;
+          }),
+        ),
+      );
+    const apply = (results: (WorkspaceTree | null)[]) => {
+      // 加载期间选中的工作区又变了：以按新列表的加载为准
+      if (workspacesRef.current !== workspaces) return;
+      const trees = results.filter((t) => t !== null);
+      // 已经不在了（在外部被删除等）的待办关掉标签；加载期间改过名、移动过、开过标签的，读到的可能是之前的样子，等下次
+      if (stateGeneration() === generation)
+        for (const t of trees)
+          pruneTodoTabs(t.name, (project, id) => !!t.projects.find((p) => p.name === project)?.todos.some((x) => x.id === id));
+      if (trees.length === 0) {
+        onHomeRef.current();
+        return;
+      }
+      if (trees.length < workspaces.length) setWorkspaces(trees.map((t) => t.name));
+      setLoaded((before) => reuseTrees(before, trees));
+    };
+    await loads.run(read, apply, () => reloadRef.current());
+  }, [workspaces, initialWorkspace, message, loads]);
+  useEffect(() => {
+    reloadRef.current = reload;
+  });
 
   useEffect(() => {
     reload();
@@ -320,10 +333,6 @@ export default function WorkspaceView({ initialWorkspace, initialSel, onHome, ha
   // 数据目录在外部变了（侧栏里选中的工作区有变化才重新加载，内容没变的部分不重新渲染）、用快速记录记了一条
   useAppEvent<DataChange>("data-changed", (c) => {
     if (workspacesTouched(c, workspacesRef.current)) reload();
-  });
-  const reloadRef = useRef(reload);
-  useEffect(() => {
-    reloadRef.current = reload;
   });
 
   // 刚取消选中的工作区不等重新加载完就从侧栏去掉
@@ -401,9 +410,13 @@ export default function WorkspaceView({ initialWorkspace, initialSel, onHome, ha
   // 另一边正显示着的待办（侧栏里它所在的项目同样算正在显示的）
   const alsoShown = otherTodos.find((t) => !!t) ?? null;
 
-  /** 改某个项目的待办列表；fn 原样返回时什么都不改，其他工作区、项目沿用原来的对象 */
+  /**
+   * 改某个项目的待办列表（后端已经改好了）；fn 原样返回时什么都不改，其他工作区、项目沿用原来的对象。
+   * 正在重新加载的读到的可能是改之前的，不再用（见 loadGate.ts）
+   */
   const updateTodos = useCallback(
     (ws: string, project: string, fn: (todos: TodoSummary[]) => TodoSummary[]) => {
+      loads.touch();
       setLoaded((ts) => {
         if (!ts) return ts;
         const next = ts.map((t) => {
@@ -418,21 +431,25 @@ export default function WorkspaceView({ initialWorkspace, initialSel, onHome, ha
         return sameItems(next, ts) ? ts : next;
       });
     },
-    [],
+    [loads],
   );
 
-  /** 改一个工作区（项目的顺序），改完重新排；fn 原样返回时什么都不改 */
-  const updateTree = useCallback((ws: string, fn: (t: WorkspaceTree) => WorkspaceTree) => {
-    setLoaded((ts) => {
-      if (!ts) return ts;
-      const next = ts.map((t) => {
-        if (t.name !== ws) return t;
-        const changed = fn(t);
-        return changed === t ? t : sortTree(changed);
+  /** 改一个工作区（项目的顺序），改完重新排；fn 原样返回时什么都不改。正在重新加载的同 updateTodos 不再用 */
+  const updateTree = useCallback(
+    (ws: string, fn: (t: WorkspaceTree) => WorkspaceTree) => {
+      loads.touch();
+      setLoaded((ts) => {
+        if (!ts) return ts;
+        const next = ts.map((t) => {
+          if (t.name !== ws) return t;
+          const changed = fn(t);
+          return changed === t ? t : sortTree(changed);
+        });
+        return sameItems(next, ts) ? ts : next;
       });
-      return sameItems(next, ts) ? ts : next;
-    });
-  }, []);
+    },
+    [loads],
+  );
 
   /** 只替换已有条目：保存回调晚到时不会把已删除/移走的待办加回来；内容没变时什么都不改（侧栏不必重新渲染） */
   const patchTodo = useCallback(
