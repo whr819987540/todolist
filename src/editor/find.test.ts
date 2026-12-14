@@ -87,10 +87,17 @@ describe("打开查找框时查什么", () => {
     expect(initialQuery(state, null).search).toBe("");
   });
 
-  it("选中了多行或很长的文字时不拿来查", () => {
+  it("选中了多行的文字时不拿来查", () => {
     expect(selectedText(makeState("«第一行\n第二行»"))).toBe("");
-    expect(selectedText(makeState(`«${"字".repeat(101)}»`))).toBe("");
+    // 选到下一行的行首也算跨行
+    expect(selectedText(makeState("«第一行\n»第二行"))).toBe("");
     expect(initialQuery(withSearch("«第一行\n第二行»"), q("月报")).search).toBe("月报");
+  });
+
+  it("选中的不跨行时多长都拿来查", () => {
+    const long = "字".repeat(300);
+    expect(selectedText(makeState(`前\n«${long}»\n后`))).toBe(long);
+    expect(initialQuery(withSearch(`«${long}»`), q("月报")).search).toBe(long);
   });
 
   it("拿选中的文字查时按普通文字查，不当成正则", () => {

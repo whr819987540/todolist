@@ -55,12 +55,11 @@ export function matchLabel(query: SearchQuery, info: MatchInfo): string {
   return info.current ? `${info.current}/${total}` : `共 ${total} 个`;
 }
 
-/** 选中的文字适合拿来查找时（不为空、在一行里、不太长）返回它 */
+/** 选中的文字适合拿来查找时（不为空、不跨行，多长都行）返回它 */
 export function selectedText(state: EditorState): string {
   const { from, to, empty } = state.selection.main;
-  if (empty || to - from > 100) return "";
-  const text = state.sliceDoc(from, to);
-  return text.includes("\n") ? "" : text;
+  if (empty || to > state.doc.lineAt(from).to) return "";
+  return state.sliceDoc(from, to);
 }
 
 /** 上一次的查找条件：切换到别的待办后再打开查找框，接着用 */
