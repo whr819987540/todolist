@@ -1,3 +1,5 @@
+import type { AppSettings, SettingsInfo } from "./types";
+
 // 快捷键的保存格式：修饰键（Ctrl、Alt、Shift，按此顺序）+ 主键，用 + 连接，例如 "Ctrl+Alt+T"。
 // 主键名与 KeyboardEvent.code 一致，字母和数字去掉 Key / Digit 前缀；Rust 端的 global-hotkey 也能解析。
 
@@ -95,6 +97,24 @@ export function isRefreshShortcut(e: KeyState): boolean {
 export function inDialog(e: Pick<Event, "target">): boolean {
   if ((e.target as Element | null)?.closest?.(".ant-modal")) return true;
   return [...document.querySelectorAll<HTMLElement>(".ant-modal-wrap")].some((w) => w.style.display !== "none");
+}
+
+/** 全局快捷键（要向系统注册，可能被其他程序占用）：设置里的字段、注册上了没有、名称 */
+const GLOBAL_SHORTCUTS = [
+  { field: "toggleShortcut", registered: "toggleShortcutRegistered", label: "显示 / 隐藏主窗口" },
+  { field: "quickCaptureShortcut", registered: "quickCaptureShortcutRegistered", label: "快速记录" },
+] as const;
+
+type Registration = Pick<SettingsInfo, (typeof GLOBAL_SHORTCUTS)[number]["registered"]> & {
+  settings: Pick<AppSettings, (typeof GLOBAL_SHORTCUTS)[number]["field"]>;
+};
+
+/** 设置了、却没注册上（被其他程序占用）的全局快捷键，如「Ctrl + Alt + T（显示 / 隐藏主窗口）」；设成不使用的不算 */
+export function unregisteredShortcuts(info: Registration): string[] {
+  return GLOBAL_SHORTCUTS.flatMap(({ field, registered, label }) => {
+    const key = info.settings[field];
+    return key && !info[registered] ? [`${shortcutLabel(key)}（${label}）`] : [];
+  });
 }
 
 /** 已经被占用的快捷键，label 如「标记完成 / 未完成」、编辑快捷键「加粗」 */

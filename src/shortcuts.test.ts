@@ -10,6 +10,7 @@ import {
   reservedShortcut,
   sameShortcut,
   shortcutLabel,
+  unregisteredShortcuts,
 } from "./shortcuts";
 
 const ev = (code: string, mods: { ctrl?: boolean; alt?: boolean; shift?: boolean } = {}) => ({
@@ -168,5 +169,30 @@ describe("有对话框开着（inDialog）", () => {
     document.body.replaceChildren(editor);
     expect(inDialog({ target: editor })).toBe(false);
     expect(inDialog({ target: null })).toBe(false);
+  });
+});
+
+// docs/requirements.md「设置备份」：恢复设置后快捷键立即生效，快捷键被其他程序占用时要提示（两个全局快捷键都算）
+describe("没注册上的全局快捷键（恢复设置后提示）", () => {
+  const info = (toggle: [string | null, boolean], quick: [string | null, boolean]) => ({
+    settings: { toggleShortcut: toggle[0], quickCaptureShortcut: quick[0] },
+    toggleShortcutRegistered: toggle[1],
+    quickCaptureShortcutRegistered: quick[1],
+  });
+
+  it("都注册上了：没有", () => {
+    expect(unregisteredShortcuts(info(["Ctrl+Alt+T", true], ["Ctrl+Alt+N", true]))).toEqual([]);
+  });
+
+  it("快速记录的注册不上也列出来，写明是哪个", () => {
+    expect(unregisteredShortcuts(info(["Ctrl+Alt+T", true], ["Ctrl+Alt+N", false]))).toEqual(["Ctrl + Alt + N（快速记录）"]);
+    expect(unregisteredShortcuts(info(["Ctrl+Alt+T", false], ["Ctrl+Alt+N", false]))).toEqual([
+      "Ctrl + Alt + T（显示 / 隐藏主窗口）",
+      "Ctrl + Alt + N（快速记录）",
+    ]);
+  });
+
+  it("设成不使用的不算", () => {
+    expect(unregisteredShortcuts(info([null, false], [null, false]))).toEqual([]);
   });
 });

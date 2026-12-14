@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { api, errMsg } from "../../api";
 import { backupDoneText } from "../../dataBackup";
 import { useSettings } from "../../settings";
+import { unregisteredShortcuts } from "../../shortcuts";
 import type { RemoteBackup, SettingsInfo, WebDavConfig, WebDavInfo } from "../../types";
 import { fullTime } from "../../utils";
 import DataBackupSettings from "./DataBackupSettings";
@@ -125,11 +126,12 @@ export default function BackupSettings() {
       if (path) message.success(`已备份设置到 ${path}`);
     });
 
+  // 恢复的设置里的全局快捷键（显示 / 隐藏主窗口、快速记录）注册不上时提示
   const restored = (info: SettingsInfo) => {
     setInfo(info);
-    const shortcut = info.settings.toggleShortcut;
-    if (shortcut && !info.toggleShortcutRegistered)
-      message.warning(`设置已恢复，但全局快捷键 ${shortcut} 被其他程序占用，请在「快捷键」里换一个`);
+    const busy = unregisteredShortcuts(info);
+    if (busy.length)
+      message.warning(`设置已恢复，但全局快捷键 ${busy.join("、")} 被其他程序占用，请在「快捷键」里换一个`);
     else message.success("设置已恢复");
   };
 

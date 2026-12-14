@@ -1,4 +1,7 @@
-// 设置「快捷键」：快速记录的全局快捷键；以前已经把别的快捷键设成 Ctrl+Alt+N 的设置文件
+// 设置「快捷键」：快速记录的全局快捷键；恢复设置时快速记录的快捷键被占用的提示；以前已经把别的快捷键设成 Ctrl+Alt+N 的设置文件
+import { join } from "node:path";
+import { makeZip } from "../lib/win.mjs";
+
 export const title = "全局快捷键设置";
 
 export default async function (t) {
@@ -74,6 +77,23 @@ export default async function (t) {
   const hf = await editHint("Ctrl+F");
   const hh = await editHint("Ctrl+H");
   check("录制编辑快捷键时 Ctrl+F、Ctrl+H 提示被占用", /查找/.test(hf) && /替换/.test(hh), { hf, hh });
+  await m.closeModal();
+
+  // 恢复设置：恢复出来的快速记录快捷键被别的程序占着时也提示（不只看「显示 / 隐藏主窗口」的）
+  const busyZip = join(t.data, "..", "TodoList-settings-busy.zip");
+  makeZip(busyZip, { ".settings.json": JSON.stringify({ ...JSON.parse(t.read(".settings.json")), quickCaptureShortcut: "Ctrl+Alt+K" }) });
+  const busy = await win.holdHotkey("K", 12);
+  await m.openSettings("备份与恢复");
+  // 「打开」对话框换成直接返回这个文件
+  await m.ev(`const url = performance.getEntriesByType("resource").map((e) => e.name).find((n) => n.includes("/src/api.ts")) ?? "/src/api.ts";
+    const { api } = await import(url); api.pickBackupFile = async () => ${JSON.stringify(busyZip)}; return 1`);
+  await m.clearToasts();
+  await m.ev(`button("从本地文件恢复设置").click();
+    (await waitFor(() => button("恢复", document.querySelector(".ant-modal-confirm-btns") ?? document.createElement("div")))).click(); return 1`);
+  const restoreToast = await t.until(async () => ((await m.toast()).includes("设置已恢复") ? await m.toast() : ""));
+  await busy.released;
+  check("恢复设置：快速记录的全局快捷键被别的程序占着时提示",
+    restoreToast.includes("Ctrl + Alt + K（快速记录）") && restoreToast.includes("被其他程序占用"), restoreToast);
   await m.closeModal();
 
   // 加快速记录之前的设置文件：别的快捷键已经是 Ctrl+Alt+N，快速记录让给它
