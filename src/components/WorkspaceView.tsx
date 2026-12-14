@@ -19,6 +19,7 @@ import {
   stepTab,
   tabIndex,
   type TodoRef,
+  viewGroups,
 } from "../tabs";
 import { allTodos, countTags } from "../tags";
 import type { TodoSummary, WorkspaceTree } from "../types";
@@ -383,29 +384,32 @@ export default function WorkspaceView({ initialWorkspace, initialSel, onHome, ha
   // 有焦点的一组正显示着的待办；显示概览等时是 null
   const activeTodo: TodoRef | null =
     sel.project && selTodoId ? { workspace: sel.workspace, project: sel.project, todoId: selTodoId } : null;
-  // 各组显示出来的标签：侧栏里选中显示的工作区里、还在的待办
-  const groupTabs = useMemo(
+  // 各组显示出来的标签（侧栏里选中显示的工作区里、还在的待办）；没有焦点的一组显示它正显示着的标签（不在了时第一个），
+  // 它的标签都没显示出来时这一组不显示；有焦点的一组的标签都藏起来了（取消选中了它们所在的工作区）、另一组还显示着：这一组
+  // 也不显示，焦点移到另一组（见下面的 effect）。工作区还没加载完时看不出藏没藏，先不动（见 tabs.ts 的 viewGroups）
+  const ready = !!loaded && workspaces.every((ws) => loaded.some((t) => t.name === ws));
+  const {
+    tabs: groupTabs,
+    others: otherTodos,
+    focusHidden,
+    shown: shownGroups,
+  } = useMemo(
     () =>
-      editorGroups.groups.map((g) =>
-        g.tabs.flatMap((t): ShownTab[] => {
-          if (!workspaces.includes(t.workspace)) return [];
+      viewGroups(
+        editorGroups,
+        (ws) => workspaces.includes(ws),
+        (t): ShownTab | null => {
           const todo = loaded
             ?.find((x) => x.name === t.workspace)
             ?.projects.find((p) => p.name === t.project)
             ?.todos.find((x) => x.id === t.todoId);
-          return todo ? [{ ...t, todo }] : [];
-        }),
+          return todo ? { ...t, todo } : null;
+        },
+        ready,
       ),
-    [editorGroups, loaded, workspaces],
+    [editorGroups, loaded, workspaces, ready],
   );
   const shownTabs = groupTabs[group];
-  // 没有焦点的一组显示它正显示着的标签（不在了时第一个）；它的标签都没显示出来（在侧栏没选中的工作区里）时这一组不显示
-  const otherTodos = editorGroups.groups.map((g, i) => (i === group ? null : (shownTab(groupTabs[i], g.current) as ShownTab | null)));
-  // 有焦点的一组的标签都藏起来了（取消选中了它们所在的工作区）、另一组还显示着：这一组也不显示，焦点移到另一组（见下面的
-  // effect）。工作区还没加载完时看不出藏没藏，先不动
-  const ready = !!loaded && workspaces.every((ws) => loaded.some((t) => t.name === ws));
-  const focusHidden = ready && !groupTabs[group].length && otherTodos.some((t) => !!t);
-  const shownGroups = editorGroups.groups.map((_, i) => i).filter((i) => (i === group ? !focusHidden : !!otherTodos[i]));
   const splitShown = shownGroups.length > 1;
   // 另一边正显示着的待办（侧栏里它所在的项目同样算正在显示的）
   const alsoShown = otherTodos.find((t) => !!t) ?? null;

@@ -343,9 +343,51 @@ export function mapGroupTabs(
 }
 
 /** 一组显示的标签：shown（这一组显示出来的标签）里它正显示着的那个，不在了时第一个；没有标签时为 null */
-export function shownTab(shown: readonly OpenTodo[], current: TodoRef | null): OpenTodo | null {
+export function shownTab<T extends OpenTodo>(shown: readonly T[], current: TodoRef | null): T | null {
   const at = tabIndex(shown, current);
   return shown[at] ?? shown[0] ?? null;
+}
+
+/** 右侧各组怎么显示，见 viewGroups */
+export interface GroupsView<T extends OpenTodo> {
+  /** 各组显示出来的标签 */
+  tabs: T[][];
+  /** 没有焦点的各组显示的标签（它正显示着的，不在了时第一个）；有焦点的一组、没有显示出来的标签的一组为 null */
+  others: (T | null)[];
+  /**
+   * 有焦点的一组的标签都藏起来了（都在侧栏里没选中的工作区里）、另一组还显示着：这一组也不显示，焦点要移到另一组
+   * （WorkspaceView 的 effect 移）
+   */
+  focusHidden: boolean;
+  /** 显示出来的组 */
+  shown: number[];
+}
+
+/**
+ * 右侧各组怎么显示（WorkspaceView 每次渲染时按标签组和加载出来的数据算）。显示出来的标签：在侧栏里选中显示的工作区里
+ * （selected）、加载出来的数据里还有这条待办的（find 找得到，返回带上待办内容的标签）。
+ *
+ * 有焦点的一组藏没藏起来只看标签所在的工作区选没选中，不看 find：改名、移动后标签先跟过去，新的位置要等重新加载完才找得到，
+ * 这期间这一组暂时没有显示出来的标签，却不是藏起来了。当成藏起来的话焦点会移到另一组，重新加载完右侧显示移过去的那条时
+ * 就开在了另一组、顶替那里的预览标签，两边开着同一条。工作区还没加载完（ready 为 false）时看不出藏没藏，先当没藏
+ */
+export function viewGroups<T extends OpenTodo>(
+  g: TabGroups,
+  selected: (workspace: string) => boolean,
+  find: (t: OpenTodo) => T | null,
+  ready: boolean,
+): GroupsView<T> {
+  const tabs = g.groups.map((x) =>
+    x.tabs.flatMap((t) => {
+      const found = selected(t.workspace) ? find(t) : null;
+      return found ? [found] : [];
+    }),
+  );
+  const others = g.groups.map((x, i) => (i === g.focused ? null : shownTab(tabs[i], x.current)));
+  const own = g.groups[g.focused]?.tabs ?? [];
+  const focusHidden = ready && own.length > 0 && own.every((t) => !selected(t.workspace)) && others.some((t) => !!t);
+  const shown = g.groups.map((_, i) => i).filter((i) => (i === g.focused ? !focusHidden : !!others[i]));
+  return { tabs, others, focusHidden, shown };
 }
 
 /**

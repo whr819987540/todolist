@@ -23,6 +23,7 @@ import {
   stepTab,
   type TabGroups,
   type TodoRef,
+  viewGroups,
 } from "./tabs";
 
 // docs/requirements.md「右侧标签页」：单击打开在预览标签里，再打开别的待办时预览标签被替换（在原处）；修改、双击、新建的是固定标签；
@@ -375,6 +376,62 @@ describe("一边显示哪个标签", () => {
     expect(shownTab(shown, todo("x"))?.todoId).toBe("a");
     expect(shownTab(shown, null)?.todoId).toBe("a");
     expect(shownTab([], todo("a"))).toBeNull();
+  });
+});
+
+// 「右侧分屏」：侧栏里没选中的工作区的标签在两边都藏起来，一边的标签都藏起来了时这一边不显示，有焦点的那一边也是（焦点移到
+// 另一边）；「项目改名、待办移动后标签跟着走」：改名、移动后标签留在原来那一边，焦点不动，另一边不受影响
+describe("分屏时显示哪几边（viewGroups）", () => {
+  const all = () => true;
+  /** 加载出来的数据里有这几条（id） */
+  const having =
+    (...ids: string[]) =>
+    (t: OpenTodo) =>
+      ids.includes(t.todoId) ? t : null;
+  /** 第 id 条待办挪到工作区 ws（取消选中 ws 时它的标签藏起来） */
+  const inWorkspace = (g: TabGroups, id: string, ws: string) => mapGroupTabs(g, ([w, p, x]) => [x === id ? ws : w, p, x]);
+  const ids = (list: readonly (OpenTodo | null)[]) => list.map((t) => t?.todoId ?? null);
+
+  it("两边都有显示出来的标签：两边都显示，没有焦点的一边显示它正显示着的", () => {
+    const v = viewGroups(make("a^", "b (c)^", 0), all, having("a", "b", "c"), true);
+    expect(v.shown).toEqual([0, 1]);
+    expect(v.focusHidden).toBe(false);
+    expect(ids(v.others)).toEqual([null, "c"]);
+    expect(v.tabs.map((x) => ids(x))).toEqual([["a"], ["b", "c"]]);
+  });
+
+  it("有焦点的一边的标签都在侧栏没选中的工作区里：这一边不显示，焦点要移到另一边", () => {
+    const g = inWorkspace(make("a^", "b^", 0), "a", "生活");
+    const v = viewGroups(g, (ws) => ws !== "生活", having("a", "b"), true);
+    expect(v.focusHidden).toBe(true);
+    expect(v.shown).toEqual([1]);
+  });
+
+  it("工作区还没加载完时看不出藏没藏：先不动", () => {
+    const g = inWorkspace(make("a^", "b^", 0), "a", "生活");
+    expect(viewGroups(g, (ws) => ws !== "生活", having("a", "b"), false).focusHidden).toBe(false);
+  });
+
+  it("没有焦点的一边的标签都藏起来了：这一边不显示，焦点不动", () => {
+    const g = inWorkspace(make("a^", "b^", 0), "b", "生活");
+    const v = viewGroups(g, (ws) => ws !== "生活", having("a", "b"), true);
+    expect(v.shown).toEqual([0]);
+    expect(v.focusHidden).toBe(false);
+    expect(ids(v.others)).toEqual([null, null]);
+  });
+
+  it("移动、改名有焦点那一边唯一的标签：重新加载完之前不算藏起来，焦点不动；重新加载完显示在原来那一边，另一边的预览标签不动", () => {
+    // 标签先跟到新的位置（需求池），加载出来的数据里还是原来的位置，新的位置要等重新加载完才找得到
+    let g = mapGroupTabs(make("a^", "(b)^", 0), ([w, p, id]) => [w, id === "a" ? "需求池" : p, id]);
+    const pending = viewGroups(g, all, (t) => (t.project === "需求" ? t : null), true);
+    expect(pending.focusHidden).toBe(false);
+    expect(pending.shown).toEqual([0, 1]);
+    // 重新加载完，右侧显示移过去的那条：开在有焦点的这一边（已经有它的标签了），另一边不变
+    g = showGroupTab(g, todo("a", "需求池"));
+    expect(groups(g)).toBe("a^ * | (b)^");
+    const done = viewGroups(g, all, (t) => t, true);
+    expect(done.shown).toEqual([0, 1]);
+    expect(ids(done.others)).toEqual([null, "b"]);
   });
 });
 

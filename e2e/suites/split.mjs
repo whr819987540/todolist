@@ -241,6 +241,39 @@ export default async function (t) {
     { tabbed, now: await layout() },
   );
 
+  // 移动有焦点那一边唯一的标签（左边只有 C）：标签留在这一边、跟到新的位置，焦点不动，另一边的预览标签不被顶替。
+  // 以前标签先跟过去、新的位置还没加载出来时这一边被当成藏起来了，焦点移到右边，加载完 C 又开在右边、顶替了 (B)
+  /** 右键左侧列表里的待办，「移动到」项目 to，等移过去 */
+  const moveTodo = async (project, id, to) => {
+    await m.click(await m.at(["工作", project, id]), { right: true });
+    await t.sleep(300);
+    const title = await m.ev(`const e = [...document.querySelectorAll(".ant-dropdown:not(.ant-dropdown-hidden) .ant-dropdown-menu-submenu-title")]
+        .find((x) => x.textContent.includes("移动到"));
+      const r = e.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }`);
+    await m.mouse("mouseMoved", title);
+    await t.until(() => m.ev(`return !!menuItem(${JSON.stringify(to)})`));
+    await m.ev(`menuItem(${JSON.stringify(to)}).click(); return 1`);
+    await t.until(() => t.exists(`工作/${to}/${id}.md`) && m.ev(`return !!row("工作", ${JSON.stringify(to)}, ${JSON.stringify(id)})`));
+    await t.sleep(800);
+  };
+  /** 第 i 边的标签各在哪个项目里 */
+  const tabProjects = (i) =>
+    m.ev(`return [...document.querySelectorAll(".editor-group")[${i}].querySelectorAll(".editor-tab")].map((e) => JSON.parse(e.dataset.tab)[1]).join(" ")`);
+  const beforeMove = await layout();
+  await moveTodo("需求", "C", "日常");
+  const moved = { layout: await layout(), left: await tabProjects(0), right: await tabProjects(1) };
+  await moveTodo("日常", "C", "需求");
+  check(
+    "移动有焦点那一边唯一的标签：标签留在这一边、跟到新的位置，焦点不动，另一边的预览标签不被顶替（移回来也一样）",
+    beforeMove === "(C)* [焦点] | A* (B)" &&
+      moved.layout === beforeMove &&
+      moved.left === "日常" &&
+      moved.right === "需求 需求" &&
+      (await layout()) === beforeMove &&
+      (await tabProjects(0)) === "需求",
+    { beforeMove, moved, back: await layout() },
+  );
+
   // 拖分隔条调整比例，双击恢复一半一半
   const bar = await m.at(".group-resizer");
   await m.drag(bar, { x: bar.x - 200, y: bar.y });
