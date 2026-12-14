@@ -10,11 +10,11 @@ import {
   PushpinFilled,
 } from "@ant-design/icons";
 import { App as AntApp, Button, Dropdown, Empty, Input, Progress, Tooltip } from "antd";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { clearFilter, describeFilter, filterByTag, isFiltering, matchFilter, useTodoFilter } from "../filter";
 import { deepTodos, leafName, subProjectsOf, topProjects } from "../projects";
 import type { ProjectNode, SortKey, TodoSummary, WorkspaceTree } from "../types";
-import { avatarColor, displayTitle, firstChar, fullTime, relativeTime, shortTime, sortTodos, useNow } from "../utils";
+import { avatarColor, displayTitle, draftAfterAdd, firstChar, fullTime, relativeTime, shortTime, sortTodos, useNow } from "../utils";
 import { type DragMove, isDraggingProject, isDraggingTodo, reorderMark } from "./DragMove";
 import { selKey } from "./sidebar/tree";
 import { type MoveTarget, projectMenu, todoMenu, workspaceMenu, type Actions } from "./menus";
@@ -176,7 +176,8 @@ export function ProjectOverview(p: {
   const { message } = AntApp.useApp();
   const now = useNow();
   const [draft, setDraft] = useState("");
-  const [adding, setAdding] = useState(false);
+  // 正在添加：不重复添加。输入框不禁用（禁用了会失去焦点，添加后不能接着输入下一条）
+  const adding = useRef(false);
   const filter = useTodoFilter();
   const filtering = isFiltering(filter);
   const sorted = sortTodos(project.todos, p.sortKey);
@@ -190,19 +191,20 @@ export function ProjectOverview(p: {
   const own = subs.length ? "自己的" : "";
 
   const quickAdd = async () => {
-    const title = draft.trim();
-    if (!title || adding) return;
-    setAdding(true);
+    const submitted = draft;
+    const title = submitted.trim();
+    if (!title || adding.current) return;
+    adding.current = true;
     try {
-      // 创建失败（例如项目文件夹在外部被删）时保留输入，方便重试
+      // 创建失败（例如项目文件夹在外部被删）时保留输入，方便重试；添加期间接着打的字留着
       if (await a.newTodo(project.name, title, false)) {
-        setDraft("");
+        setDraft((cur) => draftAfterAdd(cur, submitted));
         // 新建的不带标签、优先级
         if (filtering && !matchFilter({ tags: [], priority: 0 }, filter))
           message.info("已添加，不符合现在的筛选，列表里没有显示");
       }
     } finally {
-      setAdding(false);
+      adding.current = false;
     }
   };
 
@@ -292,7 +294,6 @@ export function ProjectOverview(p: {
           maxLength={200}
           onChange={(e) => setDraft(e.target.value)}
           onPressEnter={quickAdd}
-          disabled={adding}
         />
         <Button size="large" type="primary" onClick={() => a.newTodo(project.name, draft.trim(), true)}>
           新建并编辑

@@ -82,6 +82,21 @@ export default async function (t) {
   await m.drag(await m.at(["工作", "要搬走的"]), await m.at(["生活"]));
   check("拖动项目到别的工作区", t.exists("生活/要搬走的") && !t.exists("工作/要搬走的"));
 
+  // 项目概览里快速添加：添加后输入框清空、焦点留在里面（添加时输入框不能被禁用，禁用了焦点就丢了），接着输入下一条
+  await m.ev(`row("工作", "需求").click(); await waitFor(() => document.querySelector(".overview-title h2")?.textContent === "需求");
+    document.querySelector(".quick-add input").focus(); return 1`);
+  const titlesOf = () => t.meta("工作", "需求").map((x) => x.title);
+  await m.type("快速添加第一条");
+  await m.press("Enter");
+  const firstAdded = await t.until(() => titlesOf().includes("快速添加第一条"));
+  await t.sleep(300);
+  const afterAdd = await m.ev(`const i = document.querySelector(".quick-add input");
+    return { focus: !!i && document.activeElement === i, value: i?.value }`);
+  check("快速添加后输入框清空、焦点留在里面", firstAdded && afterAdd.focus && afterAdd.value === "", { firstAdded, afterAdd });
+  await m.type("快速添加第二条");
+  await m.press("Enter");
+  check("接着输入下一条按 Enter 也添加了", await t.until(() => titlesOf().includes("快速添加第二条")), titlesOf());
+
   // 外部修改冲突：有没保存的修改时获得焦点不重新加载，立即弹出冲突对话框（离开时另存为新待办等见 conflict 套件）
   await m.ev(`return await openTodo("工作", "日常", "D")`);
   await m.ev(`const v = view(); v.focus(); v.dispatch({ changes: { from: v.state.doc.length, insert: "\\n我在软件里加的" } }); return 1`);

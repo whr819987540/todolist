@@ -3,6 +3,7 @@ import type { TodoSummary } from "./types";
 import {
   compactTime,
   displayTitle,
+  draftAfterAdd,
   formatDuration,
   myVersionTitle,
   relativeTime,
@@ -208,5 +209,22 @@ describe("拖动调整顺序后的顺序（reorderedIds）", () => {
   it("目标或拖的那条不在了（刚被删掉）时不变", () => {
     expect(reorderedIds(list, "a", "x", "before")).toEqual(["a", "b", "c", "d"]);
     expect(reorderedIds(list, "x", "a", "before")).toEqual(["a", "b", "c", "d"]);
+  });
+});
+
+// docs/requirements.md「工作区界面」：项目概览输入标题按 Enter 快速添加，添加后输入框清空、焦点留在里面，接着输入下一条
+describe("快速添加后输入框里留下什么（draftAfterAdd）", () => {
+  it("添加期间没动过：清空", () => {
+    expect(draftAfterAdd("买牛奶", "买牛奶")).toBe("");
+    expect(draftAfterAdd("  买牛奶 ", "  买牛奶 ")).toBe("");
+  });
+
+  it("添加期间接着打的下一条留下", () => {
+    expect(draftAfterAdd("买牛奶买面包", "买牛奶")).toBe("买面包");
+  });
+
+  it("添加期间改得认不出原来的了：原样留着，不丢字", () => {
+    expect(draftAfterAdd("买面包", "买牛奶")).toBe("买面包");
+    expect(draftAfterAdd("", "买牛奶")).toBe("");
   });
 });

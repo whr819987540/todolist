@@ -163,6 +163,14 @@ export function textStats(text: string): { chars: number; lines: number } {
   return { chars, lines };
 }
 
+/**
+ * 快速添加的输入框添加成功后留下什么：submitted 是按 Enter 时框里的字，now 是现在的。添加期间输入框照常能打字
+ * （禁用了会失去焦点，添加后不能接着输入下一条），接着打的（接在后面的）留下，其余清空；期间改得认不出原来的了，原样留着
+ */
+export function draftAfterAdd(now: string, submitted: string): string {
+  return now.startsWith(submitted) ? now.slice(submitted.length) : now;
+}
+
 const AVATAR_COLORS = ["#1677ff", "#13a8a8", "#52c41a", "#fa8c16", "#722ed1", "#eb2f96", "#2f54eb", "#fa541c"];
 
 export function avatarColor(name: string): string {
