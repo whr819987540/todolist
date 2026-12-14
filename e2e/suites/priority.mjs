@@ -68,7 +68,7 @@ export default async function (t) {
   // 悬停提示、标签页的悬停说明
   await m.mouse("mouseMoved", await m.at(["工作", "需求", "A"]));
   const tip = await m.ev(`return (await waitFor(() => document.querySelector(".todo-tip")?.textContent, 3000)) ?? ""`);
-  check("侧栏行的悬停提示里写明优先级", tip.includes("高优先级"), tip);
+  check("侧栏行的悬停提示里写明「优先级：高」", tip.includes("优先级：高"), tip);
   await m.mouse("mouseMoved", { x: 900, y: 600 });
   const tabTitle = await m.ev(`return document.querySelector(".editor-tab[data-tab='" + JSON.stringify(["工作", "需求", "C"]) + "']")?.title ?? ""`);
   check("标签页的悬停说明里写明优先级", tabTitle.includes("优先级：低"), tabTitle);
