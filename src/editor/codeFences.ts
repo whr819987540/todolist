@@ -1,5 +1,5 @@
 import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
-import { EditorSelection, type EditorState, type TransactionSpec } from "@codemirror/state";
+import { EditorSelection, type EditorState, type Line, type TransactionSpec } from "@codemirror/state";
 import { type Command, type EditorView, keymap } from "@codemirror/view";
 import type { SyntaxNode } from "@lezer/common";
 
@@ -7,8 +7,10 @@ import type { SyntaxNode } from "@lezer/common";
 // 这里提供跳出代码块的办法（同 Typora）：
 // - 输入 ```语言 后回车，自动补上结尾的 ```
 // - 代码块里按 Ctrl+Enter，或在文末代码块的最后一行按 ↓，跳到代码块下面新的一行；缺结尾的 ``` 时顺便补上
+// 引用、列表项里的代码块同样：补上的 ``` 和新的一行带上引用的 >、列表的缩进，仍在引用、列表项里
 
-const OPENING = /^(\s*)(`{3,}|~{3,})/;
+/** 开头的 ``` 或 ~~~ */
+const FENCE = /^(`{3,}|~{3,})/;
 
 function tree(state: EditorState) {
   // 代码块有没有结尾要看到它后面的内容，文档不长，直接解析完
@@ -25,26 +27,60 @@ function fencedCodeAt(state: EditorState, pos: number): SyntaxNode | null {
   return null;
 }
 
+/**
+ * 代码块开头那一行 ``` 前面的原文（lead：引用的 >、列表符号、缩进），和代码块里的行、结尾的 ```、代码块下面新的一行
+ * 用的前缀（cont：同一行上的列表符号换成同样宽的空格，引用的 > 照抄），这样才仍在引用、列表项里
+ */
+export function fencePrefix(state: EditorState, block: SyntaxNode): { lead: string; cont: string } {
+  const line = state.doc.lineAt(block.from);
+  const lead = state.doc.sliceString(line.from, block.from);
+  let cont = lead;
+  for (let p = block.parent; p; p = p.parent) {
+    const mark = p.name === "ListItem" ? p.getChild("ListMark") : null;
+    if (mark && mark.from >= line.from) {
+      cont = cont.slice(0, mark.from - line.from) + " ".repeat(mark.to - mark.from) + cont.slice(mark.to - line.from);
+    }
+  }
+  return { lead, cont };
+}
+
+/** 代码块开头的 ``` 或 ~~~ */
+function fenceOf(state: EditorState, block: SyntaxNode): string {
+  return FENCE.exec(state.doc.sliceString(block.from, state.doc.lineAt(block.from).to))?.[1] ?? "```";
+}
+
 function isClosed(state: EditorState, block: SyntaxNode): boolean {
   const marks = block.getChildren("CodeMark");
   return marks.length > 1 && state.doc.lineAt(marks[marks.length - 1].from).number > state.doc.lineAt(block.from).number;
 }
 
-/** 光标移到代码块下面新的一行，缺结尾的 ``` 时补上 */
+/** 光标移到代码块下面新的一行（在引用、列表项里时仍在里面），缺结尾的 ``` 时补上 */
 function exitSpec(state: EditorState, block: SyntaxNode): TransactionSpec {
   const doc = state.doc;
   const openLine = doc.lineAt(block.from);
-  const [, indent, fence] = OPENING.exec(openLine.text) ?? ["", "", "```"];
+  const { cont } = fencePrefix(state, block);
+  const fence = fenceOf(state, block);
+  // 代码块所在的引用、列表项里的空行（除了引用的 > 只有空白）
+  const blank = (l: Line) => l.text.trim() === cont.trim();
   const last = doc.lineAt(block.to);
   let from = last.to;
-  let insert = "\n";
+  let insert = `\n${cont}`;
   if (!isClosed(state, block)) {
     // 最后一行是空行就把 ``` 写在那行，免得代码块末尾多一行空白
-    if (last.number > openLine.number && !last.text.trim()) from = last.from;
-    insert = from === last.from ? `${indent}${fence}\n` : `\n${indent}${fence}\n`;
-  } else if (last.number < doc.lines && !doc.line(last.number + 1).text.trim()) {
-    // 下面已经有空行：直接移过去
-    return { selection: EditorSelection.cursor(doc.line(last.number + 1).from), scrollIntoView: true };
+    if (last.number > openLine.number && blank(last)) from = last.from;
+    insert = from === last.from ? `${cont}${fence}\n${cont}` : `\n${cont}${fence}\n${cont}`;
+  } else if (last.number < doc.lines && blank(doc.line(last.number + 1))) {
+    // 下面已经有空行：直接移过去；空行缺了引用的 >、列表的缩进时补上
+    const next = doc.line(last.number + 1);
+    if (next.text.startsWith(cont)) {
+      return { selection: EditorSelection.cursor(next.from + cont.length), scrollIntoView: true };
+    }
+    return {
+      changes: { from: next.from, to: next.to, insert: cont },
+      selection: EditorSelection.cursor(next.from + cont.length),
+      scrollIntoView: true,
+      userEvent: "input",
+    };
   }
   return {
     changes: { from, to: from === last.from ? last.to : from, insert },
@@ -83,21 +119,20 @@ export const downOutOfCodeBlock: Command = (view) => {
   return true;
 };
 
-/** 回车：刚输入的 ```语言 没有结尾时，补上结尾并把光标放在中间 */
+/** 回车：刚输入的 ```语言 没有结尾时，补上结尾并把光标放在中间（引用、列表项里的带上引用的 >、列表的缩进） */
 export const closeFenceOnEnter: Command = (view) => {
   const { state } = view;
   const sel = state.selection.main;
   if (state.readOnly || state.selection.ranges.length > 1 || !sel.empty) return false;
   const line = state.doc.lineAt(sel.head);
-  // 反引号代码块的语言说明里不能有反引号
-  const m = /^(\s*)(`{3,}(?!.*`)|~{3,}).*$/.exec(line.text);
-  if (!m || sel.head !== line.to) return false;
-  const block = fencedCodeAt(state, line.from + m[1].length + 1);
+  if (sel.head !== line.to) return false;
+  // 按语法树认：反引号代码块的语言说明里有反引号的不算代码块（是行内代码）
+  const block = fencedCodeAt(state, sel.head);
   if (!block || state.doc.lineAt(block.from).number !== line.number || isClosed(state, block)) return false;
-  const [, indent, fence] = m;
+  const { cont } = fencePrefix(state, block);
   view.dispatch({
-    changes: { from: sel.head, insert: `\n${indent}\n${indent}${fence}` },
-    selection: EditorSelection.cursor(sel.head + 1 + indent.length),
+    changes: { from: sel.head, insert: `\n${cont}\n${cont}${fenceOf(state, block)}` },
+    selection: EditorSelection.cursor(sel.head + 1 + cont.length),
     scrollIntoView: true,
     userEvent: "input",
   });
