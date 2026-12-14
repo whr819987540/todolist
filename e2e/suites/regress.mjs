@@ -33,9 +33,27 @@ export default async function (t) {
   await t.sleep(600);
   check("从托盘调回来", main().visible);
 
+  // 只认 Ctrl+N 新建、Ctrl+S 保存：多按了 Shift、Alt 的（可以设成别的快捷键，如快速记录默认的 Ctrl+Alt+N）不新建、不保存
+  const onHome = await m.ev(`return !!(await waitFor(() => document.querySelector(".ws-card")))`);
+  await m.press("Ctrl+Shift+N");
+  await m.press("Ctrl+Alt+N");
+  await t.sleep(400);
+  const homeModal = await m.ev(`return document.querySelector(".ant-modal-title")?.textContent ?? ""`);
+  check("首页：Ctrl+Shift+N、Ctrl+Alt+N 不弹出新建工作区", onHome && !homeModal, { onHome, homeModal });
+
   await m.enter("工作");
   await m.expandAll();
   await m.ev(`return await openTodo("工作", "需求", "A")`);
+  const todoRows = () =>
+    m.ev(`return [...document.querySelectorAll(".tree-row[data-sel]")].map((r) => JSON.parse(r.dataset.sel))
+      .filter(([w, p, id]) => w === "工作" && p === "需求" && id).length`);
+  const rowsBefore = await todoRows();
+  await m.clearToasts();
+  for (const combo of ["Ctrl+Shift+N", "Ctrl+Alt+N", "Ctrl+Shift+S", "Ctrl+Alt+S"]) await m.press(combo);
+  await t.sleep(600);
+  const loose = { rows: await todoRows(), title: await m.ev(`return document.querySelector(".editor-title")?.value`), toast: await m.toast() };
+  check("工作区里：Ctrl+Shift+N、Ctrl+Alt+N 不新建待办，Ctrl+Shift+S、Ctrl+Alt+S 不保存",
+    loose.rows === rowsBefore && loose.title === "A" && !loose.toast.includes("已保存"), { rowsBefore, ...loose });
   await m.press("Ctrl+N");
   await t.sleep(800);
   const sel = await m.ev(`return document.activeElement?.classList.contains("editor-title") ? document.querySelector(".tree-row.selected")?.dataset.sel : null`);

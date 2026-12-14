@@ -112,14 +112,13 @@ export default function Home({ onEnter }: { onEnter: (workspace: string, sel?: O
   });
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const ctrl = e.ctrlKey || e.metaKey;
-      const key = e.key.toLowerCase();
       const combo = eventShortcut(e);
       if (isRefreshShortcut(e)) {
         e.preventDefault();
         if (!dataRefreshHeld()) reload();
-      } else if (ctrl && key === "n") {
-        // 新建工作区。对话框（回收站、完成记录、设置、新建工作区本身等）里不响应
+      } else if (combo === "Ctrl+N") {
+        // 新建工作区。对话框（回收站、完成记录、设置、新建工作区本身等）里不响应。只认 Ctrl+N，带着 Shift、Alt 的
+        // 可以设成别的快捷键（同工作区里）
         e.preventDefault();
         if (!inDialog(e)) createRef.current();
       } else if (combo === "Ctrl+Shift+F" || combo === "Ctrl+F") {

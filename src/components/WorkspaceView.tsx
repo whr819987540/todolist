@@ -904,7 +904,6 @@ export default function WorkspaceView({ initialWorkspace, initialSel, onHome, ha
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const ctrl = e.ctrlKey || e.metaKey;
-      const key = e.key.toLowerCase();
       const { actionsFor, sel, selTree, selTodo, keys } = kbRef.current;
       const a = actionsFor(sel.workspace);
       const combo = eventShortcut(e);
@@ -986,7 +985,8 @@ export default function WorkspaceView({ initialWorkspace, initialSel, onHome, ha
       if (isRefreshShortcut(e)) {
         e.preventDefault();
         if (!dataRefreshHeld()) reload().then(() => message.success("已刷新"));
-      } else if (ctrl && key === "s") {
+      } else if (combo === "Ctrl+S") {
+        // 只认 Ctrl+S（同下面的 Ctrl+N）：Ctrl+Shift+S、Ctrl+Alt+S 等可以设成别的快捷键，按下时不能同时保存
         e.preventDefault();
         // 存有焦点的那一边；有冲突（弹出了冲突对话框）、保存失败（已提示）时不提示「已保存」
         const editor = editorRefOf(tabsRef.current.focusedId).current;
@@ -1011,8 +1011,9 @@ export default function WorkspaceView({ initialWorkspace, initialSel, onHome, ha
           const next = stepTab(shownTabs, shownTodo, combo === "Ctrl+Tab" ? 1 : -1);
           if (next) activateTab(next);
         } else if (shownTodo && !e.repeat) closeTabs([shownTodo]);
-      } else if (ctrl && key === "n") {
-        // 在当前项目新建待办。对话框里不响应（不能在对话框后面新建、打开）
+      } else if (combo === "Ctrl+N") {
+        // 在当前项目新建待办。对话框里不响应（不能在对话框后面新建、打开）。只认 Ctrl+N：Ctrl+Shift+N、Ctrl+Alt+N
+        // （快速记录的全局快捷键默认是它）等可以设成别的快捷键，按下时不能同时新建
         e.preventDefault();
         if (dialog) return;
         const projects = selTree?.projects ?? [];
