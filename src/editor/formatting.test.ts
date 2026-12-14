@@ -1,5 +1,5 @@
 import { history, undo } from "@codemirror/commands";
-import { EditorSelection } from "@codemirror/state";
+import { EditorSelection, EditorState } from "@codemirror/state";
 import { describe, expect, it } from "vitest";
 import {
   clearFormat,
@@ -159,6 +159,74 @@ describe("代码块里不做格式、段落操作", () => {
     expect(r.text).toBe(block);
     // 按键已处理，不再落到 CodeMirror 自带的同名按键上
     expect(r.handled).toBe(true);
+  });
+});
+
+describe("选中的范围跨进代码块：代码块里的行不动，只改外面的", () => {
+  const h1 = (v: Parameters<typeof setHeading>[0]) => setHeading(v, 1);
+  const bullet = (v: Parameters<typeof toggleList>[0]) => toggleList(v, false);
+  const doc = "«前言\n```js\nlet a = 1;\n```\n结尾»";
+
+  it("段落命令（标题、列表、引用）只改代码块外面的行，``` 行和代码原样不动", () => {
+    expect(apply(doc, h1)).toBe("«# 前言\n```js\nlet a = 1;\n```\n# 结尾»");
+    expect(apply(doc, bullet)).toBe("«- 前言\n```js\nlet a = 1;\n```\n- 结尾»");
+    expect(apply(doc, toggleQuote)).toBe("«> 前言\n```js\nlet a = 1;\n```\n> 结尾»");
+    // 再按一次去掉：代码块里的行不算在「都已经是」里
+    expect(apply("«# 前言\n```js\nlet a = 1;\n```\n# 结尾»", h1)).toBe(doc);
+    expect(apply("«- 前言\n```js\nlet a = 1;\n```\n- 结尾»", bullet)).toBe(doc);
+  });
+
+  it("格式命令只给代码块外面的行加", () => {
+    expect(apply(doc, bold)).toBe("**«前言**\n```js\nlet a = 1;\n```\n**结尾»**");
+  });
+
+  it("从代码块里选到外面（光标在代码块里）时同样只改外面的", () => {
+    expect(apply("```\n代«码\n```\n段落»", h1)).toBe("```\n代«码\n```\n# 段落»");
+    expect(apply("»段落\n```\n代«码\n```", h1)).toBe("»# 段落\n```\n代«码\n```");
+    expect(apply("»段落\n```\n代«码\n```", bullet)).toBe("»- 段落\n```\n代«码\n```");
+    expect(apply("段«落\n```\n代»码\n```", bold)).toBe("段**«落**\n```\n代»码\n```");
+  });
+
+  it("列表项里的代码块：开头的 ``` 行连同列表符号不动", () => {
+    expect(apply("«甲\n- ```\n  代码\n  ```»", h1)).toBe("«# 甲\n- ```\n  代码\n  ```»");
+    expect(apply("«甲\n- ```\n  代码\n  ```»", bullet)).toBe("«- 甲\n- ```\n  代码\n  ```»");
+  });
+
+  it("选中的只有代码块里的行时什么也不改", () => {
+    const code = "```\n«甲\n乙»\n```";
+    for (const command of [h1, bullet, toggleQuote, bold, toggleLink]) expect(apply(code, command)).toBe(code);
+  });
+
+  it("几个光标、选区时每个分别看：在代码块里的不动，别的照常", () => {
+    const multi = (text: string, ranges: [number, number][]) =>
+      new TestView(
+        parsedState({
+          doc: text,
+          selection: EditorSelection.create(ranges.map(([a, b]) => EditorSelection.range(a, b))),
+          extensions: [markdownSupport(), EditorState.allowMultipleSelections.of(true)],
+        }),
+      );
+    const text = "甲乙\n```\n<u>代码</u>\n```\n<u>丙</u>";
+    const at = (s: string) => text.indexOf(s);
+    // 第一个光标在正文里，第二个在代码块里
+    let v = multi(text, [
+      [1, 1],
+      [at("代") + 1, at("代") + 1],
+    ]);
+    bold(v.asView);
+    expect(v.state.doc.toString()).toBe("甲****乙\n```\n<u>代码</u>\n```\n<u>丙</u>");
+    v = multi(text, [
+      [at("代") + 1, at("代") + 1],
+      [at("丙"), at("丙")],
+    ]);
+    clearFormat(v.asView);
+    expect(v.state.doc.toString()).toBe("甲乙\n```\n<u>代码</u>\n```\n丙");
+    v = multi(text, [
+      [0, 0],
+      [at("代"), at("代")],
+    ]);
+    setHeading(v.asView, 2);
+    expect(v.state.doc.toString()).toBe("## 甲乙\n```\n<u>代码</u>\n```\n<u>丙</u>");
   });
 });
 
@@ -342,6 +410,9 @@ describe("插入表格（Ctrl+T）", () => {
   it("代码块里、只读的不插入；插入的可以撤销", () => {
     const code = "```\n代码\n```";
     expect(insert(code, 5).doc).toBe(code);
+    // 列表项里代码块开头的那一行：光标在列表符号前面也不插（插在这一行下面就进了代码块）
+    const inList = "- ```\n  代码\n  ```";
+    expect(insert(inList, 0).doc).toBe(inList);
     const ro = view("正文", 1, [readOnly]);
     expect(insertTable(ro.asView)).toBe(true);
     expect(ro.state.doc.toString()).toBe("正文");

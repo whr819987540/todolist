@@ -40,16 +40,34 @@ function enclosing(state: EditorState, from: number, to: number, name: string): 
   return null;
 }
 
-function inCodeBlock(state: EditorState, pos: number): boolean {
-  for (const n of around(state, pos)) if (n.name === "FencedCode" || n.name === "CodeBlock") return true;
-  return false;
+/**
+ * [from, to] 碰到代码块（围栏的连同开头、结尾的 ``` 行，缩进的）时为 true。格式、段落命令不改代码块里的东西：
+ * 光标在代码块里时不做，选中的范围跨进代码块时只改代码块外面的
+ */
+function touchesCode(state: EditorState, from: number, to: number): boolean {
+  let found = false;
+  tree(state, to).iterate({
+    from,
+    to,
+    enter: (n) => {
+      if (found) return false;
+      if (n.name === "FencedCode" || n.name === "CodeBlock") {
+        found = true;
+        return false;
+      }
+    },
+  });
+  return found;
+}
+
+/** 选区覆盖的各行里代码块外面的（段落命令改的行）；all 是全部选中的行，用来看选中的是不是只有一行 */
+function editableLines(state: EditorState): { lines: Line[]; all: Line[] } {
+  const all = selectedLines(state);
+  return { lines: all.filter((l) => !touchesCode(state, l.from, l.to)), all };
 }
 
 /** 要删掉的一段原文 */
 type Span = { from: number; to: number };
-
-/** 做不了修改的时候：只读，或（段落、格式命令）光标在代码块里 */
-const blocked = (state: EditorState) => state.readOnly || inCodeBlock(state, state.selection.main.head);
 
 /** 把选区映射到改动之后，两端尽量留在插入的标记里面（光标不会跑到新加的 ** 外面） */
 function mapInside(r: SelectionRange, set: ChangeSet): SelectionRange {
@@ -205,7 +223,7 @@ function segments(state: EditorState, from: number, to: number): [number, number
  */
 export function toggleInline(view: EditorView, name: InlineStyle): boolean {
   const { state } = view;
-  if (blocked(state)) return true;
+  if (state.readOnly) return true;
   const style = STYLES[name];
   /** 包住 [a, b] 的这种格式的标记 */
   const marksAround = (a: number, b: number): Span[] | null => {
@@ -215,6 +233,7 @@ export function toggleInline(view: EditorView, name: InlineStyle): boolean {
   };
   const spec = state.changeByRange((range) => {
     if (range.empty) {
+      if (touchesCode(state, range.from, range.to)) return { range };
       const marks = marksAround(range.from, range.to);
       if (marks?.length) {
         const set = state.changes(marks);
@@ -225,7 +244,8 @@ export function toggleInline(view: EditorView, name: InlineStyle): boolean {
         range: EditorSelection.cursor(range.from + style.open.length),
       };
     }
-    const segs = segments(state, range.from, range.to);
+    // 跨进代码块时代码块里的行不加、不去
+    const segs = segments(state, range.from, range.to).filter(([a, b]) => !touchesCode(state, a, b));
     const found = segs.map(([a, b]) => marksAround(a, b));
     const changes: ChangeSpec[] =
       segs.length && found.every((m) => m?.length)
@@ -250,8 +270,9 @@ const URL_TEXT = /^(?:https?:\/\/|mailto:)\S+$/i;
  */
 export const toggleLink = (view: EditorView): boolean => {
   const { state } = view;
-  if (blocked(state)) return true;
+  if (state.readOnly) return true;
   const spec = state.changeByRange((range) => {
+    if (touchesCode(state, range.from, range.to)) return { range };
     const link = enclosing(state, range.from, range.to, "Link");
     const [open, close] = link?.getChildren("LinkMark") ?? [];
     if (link && open && close) {
@@ -319,10 +340,12 @@ function formatMarks(state: EditorState, node: SyntaxNode): Span[] {
 /** 清除格式：去掉选中部分碰到的加粗、斜体、删除线、高亮、行内代码、链接和 <u> 等标签；没有选中时去掉光标所在的格式 */
 export const clearFormat = (view: EditorView): boolean => {
   const { state } = view;
-  if (blocked(state)) return true;
+  if (state.readOnly) return true;
   const spec = state.changeByRange((range) => {
     const found: Span[] = [];
+    const inCode = touchesCode(state, range.from, range.to);
     if (range.empty) {
+      if (inCode) return { range };
       for (const n of around(state, range.head)) {
         if (n.from < range.head && range.head < n.to) found.push(...formatMarks(state, n));
       }
@@ -337,7 +360,8 @@ export const clearFormat = (view: EditorView): boolean => {
         },
       });
     }
-    found.push(...(underlineAround(state, range.from, range.to) ?? []));
+    // <u> 标签按原文找，代码块里的不算
+    if (!inCode) found.push(...(underlineAround(state, range.from, range.to) ?? []));
     // 同一处可能找到两次（<u> 标签）
     const set = state.changes(uniqueSpans(found));
     return { changes: set, range: mapInside(range, set) };
@@ -351,9 +375,9 @@ export const clearFormat = (view: EditorView): boolean => {
 /** 把选中各行的标题级别换成 pick 给的（0 是正文），标题标记写在引用、列表符号之后 */
 function changeHeadings(view: EditorView, pick: (level: number, levels: number[]) => number): boolean {
   const { state } = view;
-  if (blocked(state)) return true;
-  let lines = selectedLines(state);
-  if (lines.length > 1) lines = lines.filter((l) => l.text.trim());
+  if (state.readOnly) return true;
+  const { lines: editable, all } = editableLines(state);
+  const lines = all.length > 1 ? editable.filter((l) => l.text.trim()) : editable;
   const parsed = lines.map((line) => ({ line, p: prefix(line.text) }));
   const levels = parsed.map(({ p }) => p.heading.trim().length);
   const changes: ChangeSpec[] = [];
@@ -385,8 +409,8 @@ const QUOTED = /^([ \t]{0,3})>[ \t]?/;
 /** 引用：选中的各行都已是引用时去掉一层 >，否则每行加一层 */
 export const toggleQuote = (view: EditorView): boolean => {
   const { state } = view;
-  if (blocked(state)) return true;
-  const lines = selectedLines(state);
+  if (state.readOnly) return true;
+  const { lines, all } = editableLines(state);
   const filled = lines.filter((l) => l.text.trim());
   const changes: ChangeSpec[] = [];
   if (filled.length && filled.every((l) => QUOTED.test(l.text))) {
@@ -395,7 +419,7 @@ export const toggleQuote = (view: EditorView): boolean => {
       if (m) changes.push({ from: l.from + m[1].length, to: l.from + m[0].length });
     }
   } else {
-    for (const l of lines) changes.push({ from: l.from, insert: l.text.trim() || lines.length === 1 ? "> " : ">" });
+    for (const l of lines) changes.push({ from: l.from, insert: l.text.trim() || all.length === 1 ? "> " : ">" });
   }
   dispatchChanges(view, changes);
   return true;
@@ -407,9 +431,9 @@ export const toggleQuote = (view: EditorView): boolean => {
  */
 export function toggleList(view: EditorView, ordered: boolean): boolean {
   const { state } = view;
-  if (blocked(state)) return true;
-  let lines = selectedLines(state);
-  if (lines.length > 1) lines = lines.filter((l) => l.text.trim());
+  if (state.readOnly) return true;
+  const { lines: editable, all } = editableLines(state);
+  const lines = all.length > 1 ? editable.filter((l) => l.text.trim()) : editable;
   const parsed = lines.map((line) => ({ line, p: prefix(line.text) }));
   const changes: ChangeSpec[] = [];
   const markerFrom = (line: Line, p: Prefix) => line.from + p.quote.length + p.indent.length;
@@ -502,7 +526,7 @@ const EMPTY_TABLE = ["|  |  |  |", "| --- | --- | --- |", "|  |  |  |"].join("\n
  */
 export const insertTable = (view: EditorView): boolean => {
   const { state } = view;
-  if (blocked(state)) return true;
+  if (state.readOnly) return true;
   const { doc } = state;
   const at = state.selection.main.to;
   let line = doc.lineAt(at);
@@ -512,6 +536,8 @@ export const insertTable = (view: EditorView): boolean => {
       break;
     }
   }
+  // 这一行在代码块里（或者是代码块开头的 ``` 行）时插进去就成了代码
+  if (touchesCode(state, line.from, line.to)) return true;
   const filled = (n: number) => n >= 1 && n <= doc.lines && !!doc.line(n).text.trim();
   const blank = !line.text.trim();
   const before = blank ? (filled(line.number - 1) ? "\n" : "") : "\n\n";
