@@ -11,7 +11,7 @@
 use crate::store::{self, Store};
 use base64::Engine as _;
 use chrono::{Local, TimeZone};
-use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag, TagEnd, TextMergeStream};
+use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, RefDefs, Tag, TagEnd, TextMergeStream};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -805,15 +805,23 @@ fn item_html(item: &Item, anchor: &str, tag: usize) -> String {
 /// 正文渲染成 HTML（已做安全处理）。dir 是 .md 所在的文件夹（相对路径的图片相对于它），
 /// key 加在脚注的 id 前面，一份文档里几条待办的脚注不会撞上
 pub fn markdown(md: &str, dir: &Path, key: &str) -> String {
+    let parsed = parse_markdown(md);
+    let events: Vec<Event> = TextMergeStream::new(done_tasks(md, highlights(md, parsed)).into_iter()).collect();
+    let html = with_footnotes(inline_pass(events, dir), key);
+    sanitizer(dir.to_path_buf()).clean(&html).to_string()
+}
+
+/// 正文解析成事件（带着在源码里的位置）。Markdown 写的图片的地址照编辑器的规则去掉了转义（见 image_dests）
+fn parse_markdown(md: &str) -> Vec<(Event<'_>, Range<usize>)> {
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_GFM;
-    let parsed: Vec<(Event, Range<usize>)> = Parser::new_ext(md, options).into_offset_iter().collect();
-    let events: Vec<Event> = TextMergeStream::new(done_tasks(md, highlights(md, parsed)).into_iter()).collect();
-    let html = with_footnotes(inline_pass(events, dir), key);
-    sanitizer(dir.to_path_buf()).clean(&html).to_string()
+    let mut parser = Parser::new_ext(md, options).into_offset_iter();
+    let mut events: Vec<(Event, Range<usize>)> = parser.by_ref().collect();
+    image_dests(md, &mut events, parser.reference_definitions());
+    events
 }
 
 /// `==高亮==` 换成 &lt;mark&gt;。pulldown-cmark 没有这个语法，照编辑器的规则（src/editor/highlightMark.ts，两边要一起改）
@@ -1622,25 +1630,40 @@ enum Image {
     NotImage,
 }
 
+/// Markdown 写的图片：dest 是去掉了 Markdown 转义的地址（见 image_dests），照编辑器的规则找到图片（见 image_src）。
+/// 本地的（包括 `\\服务器\共享\…` 这样的网络路径）读进来嵌进去，网上的原样留着，别的显示成占位
 fn image_html(dest: &str, title: &str, alt: &str, dir: &Path) -> String {
-    let src = match load_image(dest, dir) {
-        Image::Remote => dest.to_string(),
-        Image::Embedded(uri) => uri,
-        Image::Missing => return format!("<span class=\"img-missing\">图片不存在：{}</span>", esc(dest)),
-        Image::NotImage => return format!("<span class=\"img-missing\">不是图片：{}</span>", esc(dest)),
+    let placeholder = |why: &str| format!("<span class=\"img-missing\">{why}：{}</span>", esc(dest));
+    let src = match image_src(dest) {
+        ImageSrc::Web { url } => url,
+        ImageSrc::Local { path } => match read_image(&dir.join(path)) {
+            Image::Embedded(uri) => uri,
+            Image::NotImage => return placeholder("不是图片"),
+            Image::Remote | Image::Missing => return placeholder("图片不存在"),
+        },
+        ImageSrc::Unsupported => return placeholder("图片不存在"),
     };
     let title = if title.is_empty() { String::new() } else { format!(" title=\"{}\"", esc(title)) };
     format!("<img src=\"{}\" alt=\"{}\"{title}>", esc(&src), esc(alt))
 }
 
+/// HTML 写的 &lt;img&gt; 的地址（只认什么见 filter_attribute）
 fn load_image(src: &str, dir: &Path) -> Image {
     let src = src.trim();
     if starts_with_ci(src, "http://") || starts_with_ci(src, "https://") || starts_with_ci(src, "data:image/") {
         return Image::Remote;
     }
     let Some(path) = local_path(src, dir) else { return Image::Missing };
-    let Ok(bytes) = std::fs::read(&path) else { return Image::Missing };
-    match image_mime(&bytes, &path) {
+    read_image(&path)
+}
+
+/// 读进本地的图片，做成 data URI；不在的、不是文件的、读不出来的是 Missing
+fn read_image(path: &Path) -> Image {
+    if !path.is_file() {
+        return Image::Missing;
+    }
+    let Ok(bytes) = std::fs::read(path) else { return Image::Missing };
+    match image_mime(&bytes, path) {
         Some(mime) => Image::Embedded(format!(
             "data:{mime};base64,{}",
             base64::engine::general_purpose::STANDARD.encode(&bytes)
@@ -1705,6 +1728,288 @@ fn image_mime(bytes: &[u8], path: &Path) -> Option<&'static str> {
             _ => return None,
         })
     })
+}
+
+// ---------------------------------------------------------------------------
+// Markdown 写的图片的地址：同编辑器（src/editor/images.ts 的 parseImageSrc，两边要一起改；两边的测试用同一张表
+// src/editor/imageSrcCases.json）
+// ---------------------------------------------------------------------------
+
+/// Markdown 写的图片的地址指向哪里（同编辑器的 ImageSrc）：Web 原样放进 &lt;img&gt;（http / https、data:image），
+/// Local 是本地路径（相对于 .md 所在的文件夹，或者绝对路径、`\\服务器\共享\…` 这样的网络路径），Unsupported 是别的
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Serialize))]
+#[cfg_attr(test, serde(tag = "kind", rename_all = "lowercase"))]
+enum ImageSrc {
+    Web { url: String },
+    Local { path: String },
+    Unsupported,
+}
+
+/// 正文里每张 Markdown 写的图片（`![说明](地址)`、`![说明][引用]`）的地址换成照编辑器的规则去掉转义的（见 unescape_dest）。
+/// pulldown-cmark 照 CommonMark 处理转义：`![](\\服务器\共享\a.png)` 开头的 `\\` 成了一个 `\`，变成当前盘根目录下的
+/// `\服务器\共享\a.png`；编辑器把开头的 `\\` 当成网络路径，字符引用（`&amp;`）也不还原。所以从源码里取出地址的原文自己
+/// 处理：行内的在说明后面的 `](` 后面，引用别处的在定义的 `[引用]:` 后面，照 pulldown-cmark 的规则找到地址的范围。
+/// 取出来的原文照 CommonMark 解析出来要和 pulldown-cmark 给的地址对得上；对不上（没想到的写法，如表格里的 `\\|`）时
+/// 用 pulldown-cmark 给的
+fn image_dests<'a>(md: &'a str, events: &mut [(Event<'a>, Range<usize>)], defs: &RefDefs<'_>) {
+    for i in 0..events.len() {
+        let dest = {
+            let Event::Start(Tag::Image { link_type, dest_url, id, .. }) = &events[i].0 else { continue };
+            let raw = match link_type {
+                LinkType::Inline => inline_dest(md, events, i),
+                LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut => {
+                    defs.get(id).and_then(|def| refdef_dest(md, def.span.start))
+                }
+                _ => None,
+            };
+            match raw.filter(|raw| commonmark_dest(raw).as_deref() == Some(&**dest_url)) {
+                Some(raw) => unescape_dest(raw),
+                None => js_trim(dest_url).to_string(),
+            }
+        };
+        if let Event::Start(Tag::Image { dest_url, .. }) = &mut events[i].0 {
+            *dest_url = dest.into();
+        }
+    }
+}
+
+/// 行内图片 `![说明](地址 "标题")` 的地址的原文（写成 `<…>` 的连同尖括号），i 是它开始的事件。说明里的东西（文字、代码、
+/// 链接、里面的图片……）都有自己的事件，最后一个结束的地方后面的第一个 `]` 就是说明的结尾，后面紧跟着 `(`
+fn inline_dest<'a>(md: &'a str, events: &[(Event<'a>, Range<usize>)], i: usize) -> Option<&'a str> {
+    let range = events[i].1.clone();
+    let mut alt_end = range.start + 2;
+    let mut depth = 0;
+    for (e, r) in &events[i + 1..] {
+        match e {
+            Event::Start(Tag::Image { .. }) => depth += 1,
+            Event::End(TagEnd::Image) if depth == 0 => break,
+            Event::End(TagEnd::Image) => depth -= 1,
+            _ => {}
+        }
+        alt_end = alt_end.max(r.end);
+    }
+    let close = alt_end + md.get(alt_end..range.end)?.find(']')?;
+    if md.as_bytes().get(close + 1) != Some(&b'(') {
+        return None;
+    }
+    let start = skip_dest_space(md, close + 2);
+    let len = link_dest_len(md.get(start..range.end)?)?;
+    md.get(start..start + len)
+}
+
+/// 引用别处地址的定义 `[引用]: 地址 "标题"` 里地址的原文（写成 `<…>` 的连同尖括号），start 是定义开头的 `[`
+fn refdef_dest(md: &str, start: usize) -> Option<&str> {
+    let b = md.as_bytes();
+    if b.get(start) != Some(&b'[') {
+        return None;
+    }
+    let mut i = start + 1;
+    loop {
+        match *b.get(i)? {
+            b'\\' => i += 1,
+            b']' => break,
+            b'[' => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    if b.get(i + 1) != Some(&b':') {
+        return None;
+    }
+    let at = skip_dest_space(md, i + 2);
+    let len = link_dest_len(md.get(at..)?)?;
+    md.get(at..at + len)
+}
+
+/// 地址前面的空白：空格、tab，最多换一次行；换了行时连同下一行开头的缩进、引用的 `>` 一起跳过（大致同 pulldown-cmark
+/// 跳过外层的引用、列表，跳错了的由 image_dests 核对出来）
+fn skip_dest_space(md: &str, mut at: usize) -> usize {
+    let b = md.as_bytes();
+    while matches!(b.get(at), Some(b' ' | b'\t')) {
+        at += 1;
+    }
+    let eol = match (b.get(at), b.get(at + 1)) {
+        (Some(b'\r'), Some(b'\n')) => 2,
+        (Some(b'\r' | b'\n'), _) => 1,
+        _ => 0,
+    };
+    if eol > 0 {
+        at += eol;
+        while matches!(b.get(at), Some(b' ' | b'\t' | b'>')) {
+            at += 1;
+        }
+    }
+    at
+}
+
+/// s 开头的链接地址有多长（同 pulldown-cmark 的 scan_link_dest）：`<…>`（不能换行，里面的 `<` `>` 要转义）连同尖括号，
+/// 或者到空白、控制字符、多出来的 `)` 为止（括号要配对，`\(` `\)` 这样转义了的不算）；不是地址时 None
+fn link_dest_len(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let escaped = |i: usize| b[i] == b'\\' && b.get(i + 1).is_some_and(u8::is_ascii_punctuation);
+    let mut i = 0;
+    if b.first() == Some(&b'<') {
+        i = 1;
+        while i < b.len() {
+            match b[i] {
+                b'\n' | b'\r' | b'<' => return None,
+                b'>' => return Some(i + 1),
+                _ if escaped(i) => i += 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        return None;
+    }
+    let mut nest = 0usize;
+    while i < b.len() {
+        match b[i] {
+            0..=0x20 => break,
+            b'(' => nest += 1,
+            b')' if nest == 0 => break,
+            b')' => nest -= 1,
+            _ if escaped(i) => i += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    (nest == 0).then_some(i)
+}
+
+/// 地址的原文照 CommonMark 解析出来的地址（pulldown-cmark 给的就是这个）
+fn commonmark_dest(raw: &str) -> Option<String> {
+    Parser::new(&format!("![]({raw})")).find_map(|e| match e {
+        Event::Start(Tag::Image { dest_url, .. }) => Some(dest_url.into_string()),
+        _ => None,
+    })
+}
+
+/// 地址的原文去掉 Markdown 的转义，同编辑器的 parseImageSrc 前半：去掉首尾的空白、写成 `<…>` 的尖括号；`\` 后面的
+/// ASCII 标点就是它自己（Windows 路径里的 `\U` 之类不受影响）；开头的 `\\` 是网络路径（`\\服务器\共享\…`），不当成转义。
+/// 字符引用（`&amp;` 这类）不还原，同编辑器
+fn unescape_dest(raw: &str) -> String {
+    let mut s = js_trim(raw);
+    if s.starts_with('<') && s.ends_with('>') {
+        s = &s[1..s.len() - 1];
+    }
+    let unc = s.starts_with("\\\\") && s[2..].chars().next().is_some_and(|c| c != '\\');
+    let mut out = String::with_capacity(s.len());
+    if unc {
+        out.push_str("\\\\");
+    }
+    let mut chars = s[if unc { 2 } else { 0 }..].chars().peekable();
+    while let Some(c) = chars.next() {
+        match chars.peek() {
+            Some(&next) if c == '\\' && next.is_ascii_punctuation() => {
+                out.push(next);
+                chars.next();
+            }
+            _ => out.push(c),
+        }
+    }
+    js_trim(&out).to_string()
+}
+
+/// JS 正则里的 `.` 不认的换行
+const JS_LINE_BREAKS: [char; 4] = ['\n', '\r', '\u{2028}', '\u{2029}'];
+
+/// JS 里算空白的字符（String.prototype.trim、正则的 `\s`）：比 Rust 的 char::is_whitespace 少了 U+0085、多了 U+FEFF
+fn is_js_space(c: char) -> bool {
+    c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')
+}
+
+/// 同 JS 的 String.prototype.trim
+fn js_trim(s: &str) -> &str {
+    s.trim_matches(is_js_space)
+}
+
+fn strip_prefix_ci<'s>(s: &'s str, prefix: &str) -> Option<&'s str> {
+    starts_with_ci(s, prefix).then(|| &s[prefix.len()..])
+}
+
+/// 去掉了 Markdown 转义的地址 s 指向哪里，同编辑器的 parseImageSrc 后半：http / https、data:image 原样放进 &lt;img&gt;；
+/// `file:///C:/…` 是 C 盘上的，`file:///…` 没有盘符的是 .md 所在的盘上的，`file://服务器/…` 是网络路径；别的协议不认
+/// （`C:\…`、`C:/…` 的盘符不算协议，`C:a.png` 也不认）；`\\服务器\…`、`//服务器/…` 统一写成 `\\服务器\…`；图片的扩展名
+/// 后面的 `?…`、`#…` 去掉；最后照 decodeURIComponent 还原 `%20` 这类转义，还原不了时照原样
+fn image_src(s: &str) -> ImageSrc {
+    if s.is_empty() {
+        return ImageSrc::Unsupported;
+    }
+    let web = strip_prefix_ci(s, "https://").or_else(|| strip_prefix_ci(s, "http://"));
+    if web.and_then(|rest| rest.chars().next()).is_some_and(|c| !is_js_space(c)) || starts_with_ci(s, "data:image/") {
+        return ImageSrc::Web { url: s.to_string() };
+    }
+    let mut path = s.to_string();
+    if let Some(rest) = strip_prefix_ci(s, "file://").filter(|rest| !rest.contains(JS_LINE_BREAKS)) {
+        path = match rest.as_bytes() {
+            [b'/', letter, b':', ..] if letter.is_ascii_alphabetic() => rest[1..].to_string(),
+            [b'/', c, ..] if *c != b'/' => rest.to_string(),
+            _ => format!("//{}", rest.trim_start_matches('/')),
+        };
+    } else if is_scheme(s) && !is_drive(s) {
+        return ImageSrc::Unsupported;
+    }
+    // 网络路径统一写成 \\服务器\…（写成 // 的也认）
+    if let [b'\\' | b'/', b'\\' | b'/', c, ..] = path.as_bytes() {
+        if !matches!(c, b'\\' | b'/') {
+            path = format!("\\\\{}", &path[2..]);
+        }
+    }
+    let path = strip_image_suffix(&path).to_string();
+    let path = decode_uri_component(&path).unwrap_or(path);
+    ImageSrc::Local { path }
+}
+
+/// s 以 `协议:` 开头（字母开头，后面是字母、数字、`+` `.` `-`）
+fn is_scheme(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.first().is_some_and(u8::is_ascii_alphabetic)
+        && b.iter().position(|&c| c == b':').is_some_and(|i| b[1..i].iter().all(|c| c.is_ascii_alphanumeric() || b"+.-".contains(c)))
+}
+
+/// s 以盘符开头：`C:`、`C:\…`、`C:/…`
+fn is_drive(s: &str) -> bool {
+    matches!(s.as_bytes(), [letter, b':'] | [letter, b':', b'\\' | b'/', ..] if letter.is_ascii_alphabetic())
+}
+
+/// 图片的扩展名后面的 `?…`、`#…`（网址的参数、锚点）去掉，同编辑器的 SUFFIX：看第一个前面紧挨着 `.字母数字` 的 `?` 或 `#`，
+/// 那个扩展名是图片的才去掉；地址里有换行时不去
+fn strip_image_suffix(path: &str) -> &str {
+    if path.contains(JS_LINE_BREAKS) {
+        return path;
+    }
+    for (q, c) in path.char_indices() {
+        if c != '?' && c != '#' {
+            continue;
+        }
+        let head = &path[..q];
+        let stem = head.trim_end_matches(|c: char| c.is_ascii_alphanumeric());
+        let ext = &head[stem.len()..];
+        if ext.is_empty() || !stem.ends_with('.') {
+            continue;
+        }
+        return if store::IMAGE_EXTS.contains(&ext.to_ascii_lowercase().as_str()) { head } else { path };
+    }
+    path
+}
+
+/// 同 JS 的 decodeURIComponent：`%` 加两位十六进制数还原成字节，按 UTF-8 解码；有别的 `%`、还原出来不是 UTF-8 时 None
+fn decode_uri_component(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = b.get(i + 1..i + 3).filter(|h| h.iter().all(u8::is_ascii_hexdigit))?;
+            out.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -2493,6 +2798,79 @@ mod tests {
     fn remote_images_stay_as_they_are() {
         let html = md("![远程](https://example.com/a.png) ![远程2](http://example.com/b.gif)");
         assert!(html.contains("src=\"https://example.com/a.png\"") && html.contains("src=\"http://example.com/b.gif\""), "{html}");
+    }
+
+    /// 正文里第一张 Markdown 写的图片的地址指向哪里（导出时就按它去读）
+    fn first_image(text: &str) -> ImageSrc {
+        parse_markdown(text)
+            .into_iter()
+            .find_map(|(e, _)| match e {
+                Event::Start(Tag::Image { dest_url, .. }) => Some(image_src(&dest_url)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("没有图片：{text}"))
+    }
+
+    /// Markdown 写的图片的地址，导出和编辑器认的一样（docs/requirements.md「导出 → 图片」）：和编辑器的
+    /// src/editor/images.test.ts 用同一张表（网络路径的几种写法、`%20` 这类转义、Markdown 的转义、引用别处的地址……），
+    /// 在 Linux 上也解析成 `\\服务器\共享\a.png` 这样的网络路径
+    #[test]
+    fn image_srcs_match_the_editor() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../../src/editor/imageSrcCases.json")).unwrap();
+        assert!(cases.len() > 40);
+        for case in &cases {
+            let text = case["md"].as_str().unwrap();
+            assert_eq!(serde_json::to_value(first_image(text)).unwrap(), case["src"], "{text}");
+        }
+    }
+
+    /// 读的是编辑器里显示的那个文件：`%20` 这类转义还原以后的、字符引用（`&amp;`）照原样的、去掉图片后面 `?…` 的
+    #[test]
+    fn markdown_images_are_read_where_the_editor_finds_them() {
+        let tmp = TempDir::new("img-like-editor");
+        const GIF: &[u8] = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;";
+        for (name, bytes) in [("a b.png", PNG), ("a%20b.png", GIF), ("c&amp;d.png", PNG), ("c&d.png", GIF), ("e.png", PNG), ("100%.png", PNG)] {
+            fs::write(tmp.0.join(name), bytes).unwrap();
+        }
+        for text in ["![](a%20b.png)", "![](c&amp;d.png)", "![](e.png?raw=true)", "![](100%.png)", "![图][e]\n\n> [e]: <e.png#w=100>"] {
+            let html = markdown(text, &tmp.0, "t-");
+            assert!(html.contains("src=\"data:image/png;base64,") && !html.contains("image/gif"), "{text}：{html}");
+        }
+    }
+
+    /// 网络路径的图片读不到（这台电脑连不上那个共享）时同别的找不到的图片，写出完整的网络路径。Windows 上会真的去连
+    /// 「服务器」，名字解析不出来要等一会儿，只在别的系统上跑；Windows 上读的是不是网络路径见下一个测试
+    #[cfg(not(windows))]
+    #[test]
+    fn unreadable_network_images_show_placeholders() {
+        let html = md("![图](\\\\服务器\\共享\\a.png) ![图][b]\n\n[b]: <//服务器/共享/b c.png>");
+        assert!(html.contains("<span class=\"img-missing\">图片不存在：\\\\服务器\\共享\\a.png</span>"), "{html}");
+        assert!(html.contains("<span class=\"img-missing\">图片不存在：//服务器/共享/b c.png</span>"), "{html}");
+    }
+
+    /// 在 Windows 上，网络路径的几种写法读的都是 `\\服务器\共享\` 这个共享里的文件（不是当前盘根目录下的 `\服务器\…`）
+    #[cfg(windows)]
+    #[test]
+    fn network_images_are_read_from_the_share() {
+        use std::path::{Component, Prefix};
+        let dir = Path::new(r"C:\Users\me\TodoList\工作\项目");
+        for text in [
+            r"![](\\服务器\共享\a.png)",
+            r"![](<\\服务器\共享\a b.png>)",
+            r"![](\\服务器\共享\a%20b.png)",
+            "![](//服务器/共享/a.png)",
+            "![](file://服务器/共享/a.png)",
+            "![图][a]\n\n[a]: \\\\服务器\\共享\\a.png",
+        ] {
+            let ImageSrc::Local { path } = first_image(text) else { panic!("{text}") };
+            let full = dir.join(&path);
+            let prefix = match full.components().next() {
+                Some(Component::Prefix(p)) => p.kind(),
+                other => panic!("{text}：{full:?} 开头是 {other:?}"),
+            };
+            assert!(matches!(prefix, Prefix::UNC(server, share) if server == "服务器" && share == "共享"), "{text}：{full:?}");
+        }
     }
 
     // ----- 文件名 -----

@@ -84,7 +84,10 @@ export type ImageSrc = { kind: "web"; url: string } | { kind: "local"; path: str
 /** 文件名后面的 ?… 或 #…（网址的参数、锚点），前面是图片的扩展名时去掉 */
 const SUFFIX = /^(.*?\.[A-Za-z0-9]+)[?#].*$/;
 
-/** 正文里写的图片地址（链接目标的原文，可能带着 <>、Markdown 的转义、%20 之类的转义）→ 去哪里找这张图片 */
+/**
+ * 正文里写的图片地址（链接目标的原文，可能带着 <>、Markdown 的转义、%20 之类的转义）→ 去哪里找这张图片。导出时 Rust 端
+ * export.rs 的 unescape_dest、image_src 照同样的规则（两边要一起改；两边的单元测试用同一张表 imageSrcCases.json）
+ */
 export function parseImageSrc(raw: string): ImageSrc {
   let s = raw.trim();
   if (s.startsWith("<") && s.endsWith(">")) s = s.slice(1, -1);

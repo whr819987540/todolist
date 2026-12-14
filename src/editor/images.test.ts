@@ -11,6 +11,7 @@ import {
   parseImageSrc,
   pastedImageExt,
 } from "./images";
+import imageSrcCases from "./imageSrcCases.json";
 import { linkTarget } from "./links";
 import { makeState, stringify, TestView } from "./testState";
 
@@ -102,6 +103,12 @@ describe("正文里的图片地址", () => {
     expect(srcOf("- 列表\n\n  [截图]: .assets/x/a.png\n\n![截图]")).toEqual(a);
     expect(srcOf("1. 一\n   > - [截图]: .assets/x/a.png\n\n![截图][]")).toEqual(a);
     expect(srcOf("![图][截图]\n\n> [截图]: .assets/x/a.png\n\n[截图]: b.png")).toEqual(a);
+  });
+
+  // 导出时认的地址同这里（docs/requirements.md「导出 → 图片」）：Rust 端 export.rs 的 image_srcs_match_the_editor
+  // 用同一张表，看导出时解析出来的一样
+  it.each(imageSrcCases)("同导出：$md", ({ md, src }) => {
+    expect(srcOf(md)).toEqual(src);
   });
 
   it("别的地址不支持", () => {
