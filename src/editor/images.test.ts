@@ -83,6 +83,14 @@ describe("正文里的图片地址", () => {
     expect(parseImageSrc("//服务器/共享/a.png")).toEqual({ kind: "local", path: "\\\\服务器/共享/a.png" });
   });
 
+  it("file:/// 后面没有盘符的是本机当前盘上的路径（主机名是空的），不当成网络路径", () => {
+    expect(parseImageSrc("file:///图片/a.png")).toEqual({ kind: "local", path: "/图片/a.png" });
+    expect(parseImageSrc("file:///a%20b.png")).toEqual({ kind: "local", path: "/a b.png" });
+    // 主机名写在 file:// 后面、或者 file:////服务器/… 这样多写了斜杠的，才是网络路径
+    expect(parseImageSrc("file:////服务器/共享/a.png")).toEqual({ kind: "local", path: "\\\\服务器/共享/a.png" });
+    expect(parseImageSrc("FILE://服务器/共享/a.png")).toEqual({ kind: "local", path: "\\\\服务器/共享/a.png" });
+  });
+
   it("![说明][引用] 引用别处的地址", () => {
     expect(srcOf("![图][截图]\n\n[截图]: .assets/x/a.png")).toEqual({ kind: "local", path: ".assets/x/a.png" });
   });

@@ -97,8 +97,12 @@ export function parseImageSrc(raw: string): ImageSrc {
   let path = s;
   const file = /^file:\/\/(.*)$/i.exec(s);
   if (file) {
-    // file:///C:/a.png → C:/a.png；file://服务器/共享/a.png → 网络路径
-    path = /^\/[A-Za-z]:/.test(file[1]) ? file[1].slice(1) : `//${file[1].replace(/^\/+/, "")}`;
+    // file:///C:/a.png → C:/a.png；file:///图片/a.png（主机名是空的，没有盘符）→ /图片/a.png，当前盘上的路径；
+    // file://服务器/共享/a.png、file:////服务器/共享/a.png → 网络路径
+    const rest = file[1];
+    if (/^\/[A-Za-z]:/.test(rest)) path = rest.slice(1);
+    else if (/^\/[^/]/.test(rest)) path = rest;
+    else path = `//${rest.replace(/^\/+/, "")}`;
   } else if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(s) && !/^[A-Za-z]:([\\/]|$)/.test(s)) {
     return { kind: "unsupported" };
   }
