@@ -274,6 +274,22 @@ export default async function (t) {
     { beforeMove, moved, back: await layout() },
   );
 
+  // 删除另一边正显示着的 A（右键左侧列表里的 A「删除」）：右边改显示 (B)；点提示里的「撤销」：A 回到右边原来的位置、仍显示它，
+  // 焦点留在左边
+  await m.click(await m.at(["工作", "需求", "A"]), { right: true });
+  await t.sleep(300);
+  await m.ev(`menuItem("删除").click(); await sleep(500);
+    button("删除", document.querySelector(".ant-modal-confirm-btns")).click(); return 1`);
+  await t.until(async () => !t.exists("工作/需求/A.md") && (await layout()) === "(C)* [焦点] | (B)*");
+  const deletedLayout = await layout();
+  await m.ev(`[...document.querySelectorAll(".ant-message-notice .undo-link")].at(-1).click(); return 1`);
+  await t.until(async () => t.exists("工作/需求/A.md") && (await layout()) === beforeMove);
+  check(
+    "删除另一边正显示着的待办后撤销：重新打开在那一边原来的位置、仍显示它，焦点不动",
+    deletedLayout === "(C)* [焦点] | (B)*" && (await layout()) === beforeMove,
+    { deletedLayout, undone: await layout() },
+  );
+
   // 拖分隔条调整比例，双击恢复一半一半
   const bar = await m.at(".group-resizer");
   await m.drag(bar, { x: bar.x - 200, y: bar.y });

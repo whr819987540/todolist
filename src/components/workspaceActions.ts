@@ -21,7 +21,7 @@ import {
 import { dropTagFromFilter, renameTagInFilter, setFilter } from "../filter";
 import { addTags, allTodos, cleanTag, countTags, MAX_TAG_CHARS, removeTags, sameTag } from "../tags";
 import { priorityText } from "../priority";
-import type { Priority, TodoSummary, WorkspaceTree } from "../types";
+import type { Priority, Restored, TodoSummary, WorkspaceTree } from "../types";
 import type { TodoAt } from "./DragMove";
 import { useExport } from "./exportFlow";
 import { compareName, displayTitle, reorderedIds, sortTodos } from "../utils";
@@ -33,14 +33,16 @@ import {
   type ListOptions,
   moveProjectState,
   moveTodoState,
+  readTabSpots,
   renameProjectState,
   renameWorkspaceState,
+  restoreTodoTabs,
 } from "../workspaceState";
 import type { Actions } from "./menus";
 import type { useNameDialog } from "./NameDialog";
 import type { TagOption, useTagDialog } from "./TagDialog";
 import { type Collapsed, type Selection, WS_KEY } from "./sidebar/tree";
-import type { TodoRef } from "../tabs";
+import { type ClosedTodo, matchRestored, type TodoRef } from "../tabs";
 import { useUndoDelete } from "./undo";
 
 /** 去重后按名称排序：侧栏里选中的工作区按这个顺序显示 */
@@ -232,6 +234,31 @@ export function useWorkspaceActions(ctx: ActionContext) {
   const inProjectOf = (ws: string, project: string) => (t: TodoRef) => t.workspace === ws && inProject(t.project, project);
   const isTodo = (ws: string, project: string, id: string) => (t: TodoRef) =>
     t.workspace === ws && t.project === project && t.todoId === id;
+
+  /** 右侧（有焦点的一边）显示着的待办：撤销删除时它要重新显示出来。批量操作挡在前面的也算，取消多选后右侧回到的就是它 */
+  const selTodoRef: TodoRef | null =
+    sel.project && sel.todoId ? { workspace: sel.workspace, project: sel.project, todoId: sel.todoId } : null;
+
+  /**
+   * 撤销删除待办（closed：删掉的那几条和删除前它们的标签在哪里）后，标签放回原来那一边原来的位置（分屏时两边都算，那一边因为删了
+   * 它消失了的重新分出来），原来正显示着的仍显示它；原来在有焦点的一边正显示着的，焦点回到那一边、右侧显示它
+   * （见 tabs.ts 的 restoreTabSpots）
+   */
+  const reopenDeleted = async (closed: ClosedTodo[], restored: Restored[]) => {
+    const back = matchRestored(
+      closed,
+      restored.flatMap((r) => (r.project && r.todoId ? [{ workspace: r.workspace, project: r.project, todoId: r.todoId }] : [])),
+    );
+    if (!back.some((x) => x.spots.length)) return;
+    // 恢复出来的待办加载出来之后，放回去的标签才显示得出来
+    await reloadRef.current();
+    let show: TodoRef | null = null;
+    for (const { todo, spots } of back) {
+      restoreTodoTabs(todo, spots);
+      if (spots.some((x) => x.shown && x.focused)) show = todo;
+    }
+    if (show) setSel({ workspace: show.workspace, project: show.project, todoId: show.todoId });
+  };
 
   /** 绑定到某个工作区的操作：侧栏里每个工作区各用各的，右侧用选中的那个 */
   const actionsFor = (ws: string): Actions => {
@@ -463,16 +490,13 @@ export function useWorkspaceActions(ctx: ActionContext) {
           await saveFirst("删除", isTodo(ws, project, t.id));
           const rid = await api.deleteTodo(ws, project, t.id);
           detachEditors(isTodo(ws, project, t.id));
+          // 撤销时重新打开它：删之前开着它的标签（分屏时两边都算）放回去，正显示着的重新显示
+          const todo = { workspace: ws, project, todoId: t.id };
+          const closed = [{ todo, spots: readTabSpots(todo, selTodoRef) }];
           if (isSel) setSel({ workspace: ws, project });
           forgetTodoState(ws, project, t.id);
           updateTodos(ws, project, (todos) => todos.filter((x) => x.id !== t.id));
-          // 撤销时，删的是正打开着的那条就重新打开它
-          undoDelete(`已删除待办「${displayTitle(t).text}」`, [rid], async ({ restored }) => {
-            const r = restored[0];
-            if (!isSel || !r?.project || !r.todoId) return;
-            await reloadRef.current();
-            setSel({ workspace: r.workspace, project: r.project, todoId: r.todoId });
-          });
+          undoDelete(`已删除待办「${displayTitle(t).text}」`, [rid], ({ restored }) => reopenDeleted(closed, restored));
         }),
       moveTodo: (project, t, target, targetWs = ws) =>
         run(async () => {
@@ -643,15 +667,21 @@ export function useWorkspaceActions(ctx: ActionContext) {
         onOk: async () => {
           const ids: string[] = [];
           const check = await unsavedCheck("删除");
-          const ok = await each(items, async ({ workspace, project, todo: t }) => {
+          // 撤销时同删除一条：删之前开着的标签放回去。先都记下（删掉前面的会关掉它们的标签，一边可能因此消失）
+          const refOf = (x: TodoAt): TodoRef => ({ workspace: x.workspace, project: x.project, todoId: x.todo.id });
+          const spotsOf = new Map(items.map((x) => [x, readTabSpots(refOf(x), selTodoRef)]));
+          const closed: ClosedTodo[] = [];
+          const ok = await each(items, async (x) => {
+            const { workspace, project, todo: t } = x;
             check(workspace, project, t.id);
             ids.push(await api.deleteTodo(workspace, project, t.id));
+            closed.push({ todo: refOf(x), spots: spotsOf.get(x) ?? [] });
             detachEditors(isTodo(workspace, project, t.id));
             forgetTodoState(workspace, project, t.id);
-            updateTodos(workspace, project, (todos) => todos.filter((x) => x.id !== t.id));
+            updateTodos(workspace, project, (todos) => todos.filter((y) => y.id !== t.id));
           });
           clearPicked();
-          if (ok) undoDelete(`已删除 ${ok} 条待办`, ids);
+          if (ok) undoDelete(`已删除 ${ok} 条待办`, ids, ({ restored }) => reopenDeleted(closed, restored));
         },
       }),
   };

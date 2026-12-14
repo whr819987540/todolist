@@ -24,6 +24,7 @@ import {
   moveTabToGroup,
   type OpenTodo,
   pinGroupTabs,
+  restoreTabSpots,
   showGroupTab,
   SINGLE_GROUP,
   splitGroups,
@@ -31,6 +32,8 @@ import {
   tabIndex,
   type TabGroup,
   type TabGroups,
+  type TabSpot,
+  tabSpots,
   type TodoRef,
 } from "./tabs";
 import type { SortKey } from "./types";
@@ -391,6 +394,12 @@ export const mergeEditorGroups = () => updateGroups(mergeGroups);
 
 /** 焦点到第 at 组 */
 export const focusEditorGroup = (at: number) => updateGroups((g) => focusGroup(g, at));
+
+/** 这条待办现在在各组里的标签：删除前记下，撤销删除时放回去（见 tabs.ts 的 tabSpots） */
+export const readTabSpots = (todo: TodoRef, focusedShows: TodoRef | null) => tabSpots(readEditorGroups(), todo, focusedShows);
+
+/** 撤销删除：恢复出来的待办的标签放回删除前的地方（见 tabs.ts 的 restoreTabSpots） */
+export const restoreTodoTabs = (todo: TodoRef, spots: readonly TabSpot[]) => updateGroups((g) => restoreTabSpots(g, todo, spots));
 
 /** 拖动两组中间的分隔条：第一组占的比例 */
 export const setEditorSplitRatio = (ratio: number) =>

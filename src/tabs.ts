@@ -322,6 +322,95 @@ export function focusGroup(g: TabGroups, at: number): TabGroups {
   return at === g.focused || !g.groups[at] ? g : { ...g, focused: at };
 }
 
+// ----- 撤销删除：删掉的待办的标签放回原来的地方 -----
+
+/** 删掉的待办原来的一个标签在哪里（删除前记下，撤销删除时放回去，见 restoreTabSpots） */
+export interface TabSpot {
+  /** 所在的组的编号 */
+  group: string;
+  /** 这一组是第几组（分屏时的哪一边）：这一组因为删了它消失了的话，撤销时在这一边重新分出来 */
+  at: number;
+  /** 在这一组的标签里的位置 */
+  index: number;
+  preview: boolean;
+  /** 这一组正显示着它 */
+  shown: boolean;
+  /** 这一组有焦点 */
+  focused: boolean;
+}
+
+/**
+ * 删除前这条待办在各组里的标签。focusedShows 是有焦点的一组正显示着的待办（右侧显示的，显示概览时为 null）；
+ * 没有焦点的一组显示它正显示着的（current）
+ */
+export function tabSpots(g: TabGroups, todo: TodoRef, focusedShows: TodoRef | null): TabSpot[] {
+  const out: TabSpot[] = [];
+  g.groups.forEach((x, i) => {
+    const index = tabIndex(x.tabs, todo);
+    if (index < 0) return;
+    const focused = i === g.focused;
+    const shown = sameRef(focused ? focusedShows : x.current, todo);
+    out.push({ group: x.id, at: i, index, preview: x.tabs[index].preview, shown, focused });
+  });
+  return out;
+}
+
+/**
+ * 撤销删除：把恢复出来的待办（id 可能换了）的标签放回删除前的地方（spots）。那一组还在时插回原来的位置；已经消失了（删的是
+ * 它唯一的标签，见 dropEmpty）时重新分屏，在原来那一边分出这一组（方向、比例还是原来的）。原来是那一组正显示着的，仍是那一组
+ * 正显示着的；原来在有焦点的一组里正显示着的，焦点回到那一组（右侧显示它要调用的地方改 sel），否则焦点不动。
+ * 那一组现在已经有预览标签时放回成固定的（每组最多一个预览标签）；已经开着它的不再开
+ */
+export function restoreTabSpots(g: TabGroups, todo: TodoRef, spots: readonly TabSpot[]): TabGroups {
+  let out = g;
+  let focusTo = g.groups[g.focused]?.id;
+  for (const s of spots) {
+    let at = out.groups.findIndex((x) => x.id === s.group);
+    if (at < 0) {
+      // 两组都在时编号都在用，不会找不到
+      if (out.groups.length > 1) continue;
+      const added: TabGroup = { id: s.group, tabs: [], current: null };
+      const groups = s.at === 0 ? [added, ...out.groups] : [...out.groups, added];
+      out = { ...out, groups };
+      at = groups.indexOf(added);
+    }
+    out = withGroup(out, at, (x) => {
+      const tab: OpenTodo = { ...ref(todo), preview: s.preview && !x.tabs.some((t) => t.preview) };
+      const tabs = tabIndex(x.tabs, todo) >= 0 ? x.tabs : [...x.tabs.slice(0, s.index), tab, ...x.tabs.slice(s.index)];
+      return { ...x, tabs, current: s.shown ? ref(todo) : x.current };
+    });
+    if (s.shown && s.focused) focusTo = s.group;
+  }
+  if (out === g) return g;
+  return { ...out, focused: Math.max(0, out.groups.findIndex((x) => x.id === focusTo)) };
+}
+
+/** 删掉的一条待办和删除前它的标签在哪里 */
+export interface ClosedTodo {
+  todo: TodoRef;
+  spots: TabSpot[];
+}
+
+/**
+ * 撤销删除后恢复出来的待办（restored，按恢复的顺序，没恢复成的不在里面；文件名被占用时 id 换了一个）对上删掉的那几条（closed，
+ * 按删除的顺序）：同一个项目里 id 一样的先对上，剩下的（id 换了的）按先后对上同一个项目里还没对上的。返回对上了的，todo 是
+ * 恢复后的样子
+ */
+export function matchRestored(closed: readonly ClosedTodo[], restored: readonly TodoRef[]): ClosedTodo[] {
+  const left = [...closed];
+  const pairs = new Map<TodoRef, ClosedTodo>();
+  const take = (r: TodoRef, same: (c: ClosedTodo) => boolean) => {
+    const i = left.findIndex(same);
+    if (i < 0) return;
+    pairs.set(r, { todo: r, spots: left[i].spots });
+    left.splice(i, 1);
+  };
+  for (const r of restored) take(r, (c) => sameTodo(c.todo, r));
+  for (const r of restored)
+    if (!pairs.has(r)) take(r, (c) => c.todo.workspace === r.workspace && c.todo.project === r.project);
+  return restored.flatMap((r) => pairs.get(r) ?? []);
+}
+
 /** 改名、移动、删除之后，各组的标签和正显示着的跟过去（见 mapTabs）；一组的标签都删了时这一组消失 */
 export function mapGroupTabs(
   g: TabGroups,

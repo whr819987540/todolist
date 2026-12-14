@@ -6,6 +6,7 @@ import {
   focusGroup,
   keepGroupTab,
   mapGroupTabs,
+  matchRestored,
   mapTabs,
   mergeGroups,
   moveGroupTab,
@@ -15,6 +16,7 @@ import {
   type OpenTodo,
   openTab,
   pinGroupTabs,
+  restoreTabSpots,
   shownTab,
   showGroupTab,
   SINGLE_GROUP,
@@ -22,6 +24,7 @@ import {
   stepAcrossGroups,
   stepTab,
   type TabGroups,
+  tabSpots,
   type TodoRef,
   viewGroups,
 } from "./tabs";
@@ -432,6 +435,99 @@ describe("分屏时显示哪几边（viewGroups）", () => {
     const done = viewGroups(g, all, (t) => t, true);
     expect(done.shown).toEqual([0, 1]);
     expect(ids(done.others)).toEqual([null, "b"]);
+  });
+});
+
+// 「基础 → 回收站」：删除后的提示里带「撤销」，撤销的是正打开着的待办时重新打开它。分屏时两边都算：标签放回原来那一边原来的
+// 位置，那一边因为删了它消失了的重新分出来；原来正显示着的仍显示它，有焦点的一边正显示着的焦点回到那一边，否则焦点不动
+describe("撤销删除时把标签放回去", () => {
+  /** 删掉 id（同 forgetTodoState：两边的标签都关掉），撤销时恢复成 back（id 可能换了） */
+  const undo = (g: TabGroups, id: string, focusedShows: TodoRef | null, back = todo(id)) => {
+    const spots = tabSpots(g, todo(id), focusedShows);
+    const deleted = mapGroupTabs(g, (k) => (k[2] === id ? null : k));
+    return { spots, deleted, restored: restoreTabSpots(deleted, back, spots) };
+  };
+
+  it("记下各边里的位置、是不是预览标签、正显示着没有：有焦点的一边看右侧显示的，另一边看它正显示着的", () => {
+    const g = make("x (a)^", "a^ y", 0);
+    expect(tabSpots(g, todo("a"), todo("a"))).toEqual([
+      { group: "a", at: 0, index: 1, preview: true, shown: true, focused: true },
+      { group: "b", at: 1, index: 0, preview: false, shown: true, focused: false },
+    ]);
+    // 有焦点的一边显示着概览：不算正显示着
+    expect(tabSpots(g, todo("a"), null)[0].shown).toBe(false);
+    expect(tabSpots(g, todo("n"), null)).toEqual([]);
+  });
+
+  it("另一边正显示着的：放回那一边原来的位置、仍显示它，焦点不动", () => {
+    const { deleted, restored } = undo(make("x^", "a^ y", 0), "a", todo("x"));
+    expect(groups(deleted)).toBe("x^ * | y^");
+    expect(groups(restored)).toBe("x^ * | a^ y");
+  });
+
+  it("另一边只开着它（删了以后那一边消失了）：重新分出那一边，在原来那一侧，方向、比例不变，焦点不动", () => {
+    const g = { ...make("x^", "a^", 0), direction: "column" as const, ratio: 0.3 };
+    const { deleted, restored } = undo(g, "a", todo("x"));
+    expect(groups(deleted)).toBe("x^ *");
+    expect(groups(restored)).toBe("x^ * | a^");
+    expect(restored.groups.map((x) => x.id)).toEqual(["a", "b"]);
+    expect([restored.direction, restored.ratio]).toEqual(["column", 0.3]);
+    // 消失的是左边一边：重新分出来也在左边
+    const left = undo(make("a^", "x^", 1), "a", todo("x")).restored;
+    expect(groups(left)).toBe("a^ | x^ *");
+  });
+
+  it("有焦点的一边正显示着的：放回原来的位置，焦点回到那一边（那一边消失了的重新分出来）", () => {
+    expect(groups(undo(make("x (a)^"), "a", todo("a")).restored)).toBe("x (a)^ *");
+    const { deleted, restored } = undo(make("a^", "y^", 0), "a", todo("a"));
+    expect(groups(deleted)).toBe("y^ *");
+    expect(groups(restored)).toBe("a^ * | y^");
+  });
+
+  it("没显示着的标签也放回原来的位置，正显示着的不变", () => {
+    expect(groups(undo(make("x a y^"), "a", todo("y")).restored)).toBe("x a y^ *");
+  });
+
+  it("两边都开着：两边都放回去", () => {
+    expect(groups(undo(make("x a^", "a^ y", 1), "a", todo("a")).restored)).toBe("x a^ | a^ y *");
+  });
+
+  it("那一边现在已经有预览标签（删掉后又单击打开了别的）：放回成固定的，不会有两个预览标签", () => {
+    const g = make("x (a)^");
+    const spots = tabSpots(g, todo("a"), todo("a"));
+    const after = showGroupTab(mapGroupTabs(g, (k) => (k[2] === "a" ? null : k)), todo("z"));
+    expect(groups(after)).toBe("x (z)^ *");
+    expect(groups(restoreTabSpots(after, todo("a"), spots))).toBe("x a^ (z) *");
+  });
+
+  it("恢复后换了 id（文件名被占用）：放回去的是新的 id", () => {
+    const { restored } = undo(make("x^", "a^ y", 0), "a", todo("x"), todo("a2"));
+    expect(groups(restored)).toBe("x^ * | a2^ y");
+  });
+
+  it("删除前没开着标签：什么都不变", () => {
+    const g = make("x^");
+    expect(restoreTabSpots(g, todo("a"), tabSpots(g, todo("a"), todo("x")))).toBe(g);
+  });
+
+  it("恢复出来的对上删掉的：id 一样的先对上，换了 id 的按先后对上同一个项目里剩下的，没恢复成的不算", () => {
+    const spot = (index: number) => [{ group: "a", at: 0, index, preview: false, shown: false, focused: true }];
+    const closed = [
+      { todo: todo("a"), spots: spot(0) },
+      { todo: todo("b"), spots: spot(1) },
+      { todo: todo("c", "日常"), spots: spot(2) },
+    ];
+    // b 没恢复成；a 换成了 a2；c 照原样
+    const back = matchRestored(closed, [todo("a2"), todo("c", "日常")]);
+    expect(back.map((x) => [x.todo.todoId, x.spots[0].index])).toEqual([
+      ["a2", 0],
+      ["c", 2],
+    ]);
+    // 恢复出来的顺序和删除的顺序不一样也照 id 对上
+    expect(matchRestored(closed, [todo("b"), todo("a")]).map((x) => [x.todo.todoId, x.spots[0].index])).toEqual([
+      ["b", 1],
+      ["a", 0],
+    ]);
   });
 });
 
