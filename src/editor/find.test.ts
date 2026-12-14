@@ -118,6 +118,14 @@ describe("输入时跳到哪个结果", () => {
     expect(m!.from).toBe(0);
   });
 
+  it("光标在唯一的匹配中间时，从头找找得到它", () => {
+    const one = makeState("今天写周报了");
+    const at = one.doc.toString().indexOf("周报");
+    expect(firstMatchFrom(one, q("周报"), at + 1)).toMatchObject({ from: at, to: at + 2 });
+    const date = makeState("日期 2026-10-02");
+    expect(firstMatchFrom(date, q("\\d{4}-\\d\\d-\\d\\d", { regexp: true }), 8)).toMatchObject({ from: 3, to: 13 });
+  });
+
   it("没有匹配、条件无效时返回 null", () => {
     expect(firstMatchFrom(state, q("年报"), 0)).toBeNull();
     expect(firstMatchFrom(state, q("("), 0)).toBeNull();

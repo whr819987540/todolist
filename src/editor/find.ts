@@ -84,12 +84,16 @@ export function initialQuery(state: EditorState, last: SearchQuery | null): Sear
   });
 }
 
-/** 输入查找内容时跳到从 from 往后（到末尾后从头）的第一个匹配；没有匹配返回 null */
+/**
+ * 输入查找内容时跳到从 from 往后（到末尾后从头）的第一个匹配；没有匹配返回 null。
+ * 从头找时找整篇的第一个：from 落在一个匹配中间时，后面找不到它（它从 from 前面开始），只找到 from 为止也找不到它
+ * （它到 from 后面才完），唯一的匹配就是它时也要找得到
+ */
 export function firstMatchFrom(state: EditorState, query: SearchQuery, from: number): { from: number; to: number } | null {
   if (!query.valid) return null;
   const after = query.getCursor(state, from).next();
   if (!after.done) return after.value;
-  const wrapped = query.getCursor(state, 0, from).next();
+  const wrapped = query.getCursor(state).next();
   return wrapped.done ? null : wrapped.value;
 }
 
