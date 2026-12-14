@@ -27,14 +27,16 @@ const lines = (s) => s.split(/\r?\n/).filter(Boolean);
 export const MAIN_TITLE = "待办清单";
 export const QUICK_TITLE = "快速记录";
 
-/** 进程的两个窗口（主窗口、快速记录小窗）现在的样子；没有的为 null */
+/** 进程的两个窗口（主窗口、快速记录小窗）现在的样子，没有的为 null；quickCount 是有几个快速记录小窗（应该最多一个） */
 export function windows(pid) {
   const out = {};
+  let quickCount = 0;
   for (const l of lines(win("windows", { ProcId: pid }))) {
     const [title, visible, max, min, fg, ex] = l.split("|");
     out[title] = { visible: visible === "True", max: max === "True", min: min === "True", fg: fg === "True", exStyle: parseInt(ex, 16) };
+    if (title === QUICK_TITLE) quickCount++;
   }
-  return { main: out[MAIN_TITLE] ?? null, quick: out[QUICK_TITLE] ?? null };
+  return { main: out[MAIN_TITLE] ?? null, quick: out[QUICK_TITLE] ?? null, quickCount };
 }
 
 /** ShowWindow：3 最大化、9 还原、6 最小化 */

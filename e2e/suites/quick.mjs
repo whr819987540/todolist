@@ -195,4 +195,8 @@ export default async function (t) {
   });
   check("刚启动、小窗还没建好时按快捷键也能弹出来，程序不卡", early?.visible && (await t.main.ev(`return 1`)) === 1, early);
   win.hotkey(quickKey);
+  // 启动 3 秒后预先建小窗时，按快捷键已经建好了：用建好的，不再建第二个（两处同时建时也只建出一个）。藏着的也数
+  await t.sleep(3500);
+  const quickCount = win.windows().quickCount;
+  check("预先建小窗时已经建好了的不再建第二个，一直只有一个小窗", quickCount === 1, quickCount);
 }

@@ -523,9 +523,17 @@ fn show_main(app: AppHandle) {
 
 const QUICK: &str = "quick";
 
+/// 建快速记录小窗时拿着，查有没有和建成一气呵成。Tauri 只拿已经挂进窗口表里的窗口查 label 重没重复：
+/// WebviewWindowBuilder::build 先查表，再让主线程去建，回来才挂进表里（tauri 的 WindowBuilder::build_internal），
+/// 两处同时建（启动后预先建的、刚启动就按了快捷键的）时都查不到对方，会建出两个小窗，后挂进表里的盖掉先挂的。
+/// 弹出来的要是没在表里的那个，按 Enter、Esc 藏起来的是表里的另一个，它就一直留在屏幕上
+static QUICK_BUILDING: Mutex<()> = Mutex::new(());
+
 /// 快速记录小窗：第一次用时才建，之后隐藏起来留着（启动后过一会儿也会先建好，第一次按快捷键不用等）。
-/// 不能在主线程的事件处理里调用：WebView2 在那里同步建窗口可能卡死（Tauri 文档的已知问题），要在别的线程里建
+/// 不能在主线程的事件处理里调用：WebView2 在那里同步建窗口可能卡死（Tauri 文档的已知问题），要在别的线程里建。
+/// 拿着 QUICK_BUILDING 建不会卡住主线程：build 在别的线程里只是把建窗口的事交给主线程、不等它建完，主线程也不拿这把锁
 fn quick_window(app: &AppHandle) -> Option<WebviewWindow> {
+    let _building = QUICK_BUILDING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(w) = app.get_webview_window(QUICK) {
         return Some(w);
     }
@@ -542,9 +550,7 @@ fn quick_window(app: &AppHandle) -> Option<WebviewWindow> {
     if let Some(args) = main_browser_args(app) {
         builder = builder.additional_browser_args(&args);
     }
-    let built = builder.build();
-    // 两处同时在建（启动时预先建的和按了快捷键的）：后建的会因为 label 重复失败，用先建好的
-    built.ok().or_else(|| app.get_webview_window(QUICK))
+    builder.build().ok()
 }
 
 /// 主窗口的 WebView2 参数：别的窗口（快速记录小窗、打印 PDF 用的）要用一样的，同一个数据目录里参数不同的 WebView 建不起来
