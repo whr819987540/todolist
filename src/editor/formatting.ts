@@ -374,20 +374,101 @@ export const clearFormat = (view: EditorView): boolean => {
 
 // ---- 段落 ----
 
-/** 把选中各行的标题级别换成 pick 给的（0 是正文），标题标记写在引用、列表符号之后 */
+/** 行首的引用标记和缩进 */
+const QUOTE_LEAD = /^(?:[ \t]*>[ \t]?)*[ \t]*/;
+
+/** 能当下面画线的标题（=== / ---）的下划线的行：上面一行是正文时，这一行会把它变成标题 */
+const UNDERLINE = /^(?:=+|-+)[ \t]*$/;
+
+/** 紧接在正文后面也另起一块、不会接到正文里的行：列表项、# 标题、引用、代码块 */
+const INTERRUPTS = /^(?:[-+*][ \t]+\S|1[.)][ \t]+\S|#{1,6}(?:[ \t]|$)|>|`{3}|~{3})/;
+
+/** line 所在的下面画 === / --- 的标题（这一行是它的文字或下划线） */
+function setextAt(state: EditorState, line: Line): SyntaxNode | null {
+  for (let n: SyntaxNode | null = tree(state, line.to).resolveInner(line.to, -1); n; n = n.parent) {
+    if (n.name === "SetextHeading1" || n.name === "SetextHeading2") return n;
+    if (n.name === "Document") break;
+  }
+  return null;
+}
+
+/**
+ * 下面画 === / --- 的标题（Setext）改成 next 级：1、2 级换下划线的 = / -；3～6 级改成 # 标题（几行文字接成一行，
+ * 去掉下划线那一行）；0 变回正文，去掉下划线（下一行会接到这段正文里时留下一个空行隔开）
+ */
+function setextChanges(state: EditorState, heading: SyntaxNode, next: number): ChangeSpec[] {
+  const { doc } = state;
+  const mark = heading.getChild("HeaderMark");
+  if (!mark) return [];
+  const underline = doc.lineAt(mark.from);
+  if (next === 1 || next === 2) {
+    return [{ from: mark.from, to: mark.to, insert: (next === 1 ? "=" : "-").repeat(mark.to - mark.from) }];
+  }
+  const first = doc.lineAt(heading.from);
+  /** 删掉下划线那一整行 */
+  const dropUnderline = { from: underline.from - 1, to: underline.to };
+  if (next === 0) {
+    const after = underline.number < doc.lines ? doc.line(underline.number + 1).text : "";
+    const rest = after.slice(QUOTE_LEAD.exec(after)![0].length);
+    if (!rest || INTERRUPTS.test(rest)) return [dropUnderline];
+    // 下一行是正文：留下一个空行（引用里留着 >），不然它接到这段里
+    const quote = /^(?:[ \t]*>[ \t]?)*/.exec(underline.text)![0].trimEnd();
+    return [{ from: underline.from, to: underline.to, insert: quote }];
+  }
+  const changes: ChangeSpec[] = [{ from: heading.from, insert: `${"#".repeat(next)} ` }];
+  // # 标题只有一行：几行文字用空格接起来
+  for (let n = first.number + 1; n < underline.number; n++) {
+    const prev = doc.line(n - 1);
+    const line = doc.line(n);
+    changes.push({
+      from: prev.from + prev.text.trimEnd().length,
+      to: line.from + QUOTE_LEAD.exec(line.text)![0].length,
+      insert: " ",
+    });
+  }
+  changes.push(dropUnderline);
+  return changes;
+}
+
+/**
+ * 把选中各行的标题级别换成 pick 给的（0 是正文），标题标记写在引用、列表符号之后。下面画 === / --- 的标题
+ * 连同下划线算一个（setextChanges）；# 标题变回正文、下一行像 === / --- 时隔一个空行，免得变成下面画线的标题
+ */
 function changeHeadings(view: EditorView, pick: (level: number, levels: number[]) => number): boolean {
   const { state } = view;
   if (state.readOnly) return true;
+  const { doc } = state;
   const { lines: editable, all } = editableLines(state);
   const lines = all.length > 1 ? editable.filter((l) => l.text.trim()) : editable;
-  const parsed = lines.map((line) => ({ line, p: prefix(line.text) }));
-  const levels = parsed.map(({ p }) => p.heading.trim().length);
+  const units: { line: Line; setext: SyntaxNode | null; level: number }[] = [];
+  for (const line of lines) {
+    const setext = setextAt(state, line);
+    if (setext) {
+      if (!units.some((u) => u.setext?.from === setext.from)) {
+        units.push({ line, setext, level: setext.name === "SetextHeading1" ? 1 : 2 });
+      }
+    } else {
+      units.push({ line, setext: null, level: prefix(line.text).heading.trim().length });
+    }
+  }
+  const levels = units.map((u) => u.level);
   const changes: ChangeSpec[] = [];
-  parsed.forEach(({ line, p }, i) => {
-    const next = pick(levels[i], levels);
-    if (next === levels[i]) return;
+  units.forEach(({ line, setext, level }) => {
+    const next = pick(level, levels);
+    if (next === level) return;
+    if (setext) {
+      changes.push(...setextChanges(state, setext, next));
+      return;
+    }
+    const p = prefix(line.text);
     const from = line.from + p.quote.length + p.indent.length + p.marker.length + p.task.length;
     changes.push({ from, to: from + p.heading.length, insert: next ? `${"#".repeat(next)} ` : "" });
+    if (next === 0 && line.number < doc.lines) {
+      const below = doc.line(line.number + 1).text;
+      if (UNDERLINE.test(below.slice(QUOTE_LEAD.exec(below)![0].length))) {
+        changes.push({ from: line.to, insert: state.lineBreak + /^(?:[ \t]*>[ \t]?)*/.exec(below)![0].trimEnd() });
+      }
+    }
   });
   dispatchChanges(view, changes);
   return true;

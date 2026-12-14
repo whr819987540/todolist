@@ -281,6 +281,69 @@ describe("标题", () => {
   });
 });
 
+describe("下面画 === / --- 的标题", () => {
+  const h = (level: number) => (v: Parameters<typeof setHeading>[0]) => setHeading(v, level);
+
+  it("认得出级别：已经是这一级时变回正文，去掉下划线", () => {
+    expect(apply("会议|纪要\n===\n\n正文", h(1))).toBe("会议|纪要\n\n正文");
+    expect(apply("会议|纪要\n---", h(2))).toBe("会议|纪要");
+    expect(apply("会议|纪要\n===", setParagraph)).toBe("会议|纪要");
+  });
+
+  it("光标在下划线那一行上也算这个标题，不在 === 前面加 #", () => {
+    expect(apply("会议纪要\n==|=\n\n正文", h(1))).toBe("会议纪要|\n\n正文");
+    expect(apply("会议纪要\n---|", h(1))).toBe("会议纪要\n===|");
+  });
+
+  it("1、2 级之间换下划线", () => {
+    expect(apply("会议|纪要\n===", h(2))).toBe("会议|纪要\n---");
+    expect(apply("会议|纪要\n----", h(1))).toBe("会议|纪要\n====");
+    expect(apply("会议|纪要\n---", headingUp)).toBe("会议|纪要\n===");
+    expect(apply("会议|纪要\n===", headingUp)).toBe("会议|纪要\n===");
+    expect(apply("会议|纪要\n===", headingDown)).toBe("会议|纪要\n---");
+  });
+
+  it("3～6 级改成 # 标题，去掉下划线那一行；几行文字接成一行", () => {
+    expect(apply("会议|纪要\n---\n正文", h(3))).toBe("### 会议|纪要\n正文");
+    expect(apply("会议|纪要\n---", headingDown)).toBe("### 会议|纪要");
+    expect(apply("第一|行\n第二行\n===", h(4))).toBe("#### 第一|行 第二行");
+  });
+
+  it("变回正文时下一行是正文：留一个空行隔开，不接到这段里", () => {
+    expect(apply("会议|纪要\n===\n正文", setParagraph)).toBe("会议|纪要\n\n正文");
+    // 下一行是列表、标题这些另起一块的：直接去掉下划线
+    expect(apply("会议|纪要\n===\n- 甲", setParagraph)).toBe("会议|纪要\n- 甲");
+    // 下一行也像 ===：留着空行，不然又成了标题
+    expect(apply("会议|纪要\n===\n===", setParagraph)).toBe("会议|纪要\n\n===");
+  });
+
+  it("引用、列表项里的", () => {
+    expect(apply("> 会议|纪要\n> ===\n> 正文", setParagraph)).toBe("> 会议|纪要\n>\n> 正文");
+    expect(apply("> 会议|纪要\n> ---", h(3))).toBe("> ### 会议|纪要");
+    expect(apply("- 会议|纪要\n  ---\n- 乙", setParagraph)).toBe("- 会议|纪要\n- 乙");
+    expect(apply("- 会议|纪要\n  ---", h(1))).toBe("- 会议|纪要\n  ===");
+    expect(apply("- 第一|行\n  第二行\n  ---", h(5))).toBe("- ##### 第一|行 第二行");
+  });
+
+  it("和别的行一起选中：算一个标题", () => {
+    expect(apply("«会议纪要\n===\n正文»", h(2))).toBe("«会议纪要\n---\n## 正文»");
+    expect(apply("«# 甲\n乙\n===»", h(1))).toBe("«甲\n乙»");
+  });
+});
+
+describe("# 标题变回正文时，下一行像 === / --- 的", () => {
+  it("隔一个空行，免得变成下面画线的标题", () => {
+    expect(apply("# 会议|纪要\n---", setParagraph)).toBe("会议|纪要\n\n---");
+    expect(apply("## 会议|纪要\n===\n正文", (v) => setHeading(v, 2))).toBe("会议|纪要\n\n===\n正文");
+    expect(apply("> # 会议|纪要\n> ---", setParagraph)).toBe("> 会议|纪要\n>\n> ---");
+    expect(apply("###### 会议|纪要\n---", headingDown)).toBe("会议|纪要\n\n---");
+  });
+
+  it("下一行不像时照旧", () => {
+    expect(apply("# 会议|纪要\n- - -", setParagraph)).toBe("会议|纪要\n- - -");
+  });
+});
+
 describe("引用", () => {
   it("加上，再按一次去掉", () => {
     expect(apply("一句|话", toggleQuote)).toBe("> 一句|话");
