@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   matchTarget,
   parseTargetKey,
+  QuickTargetChoice,
   readDraft,
   submitKey,
   targetExists,
@@ -107,6 +108,77 @@ describe("存到哪个项目", () => {
   it("名字里有斜杠、引号也能对回去", () => {
     const t = { workspace: 'A "B"', project: "C / D" };
     expect(parseTargetKey(targetKey(t))).toEqual(t);
+  });
+});
+
+// 「快速记录」：改了存到哪个项目就记住，工作区 / 项目改名、移动后跟着改。弹出时重新读的设置还没回来就按了 Enter，
+// 也要存到改名、移动后的项目里，不能按旧名字新建一个
+describe("保存时存到哪里（QuickTargetChoice）", () => {
+  const inbox = { workspace: "收件箱", project: "快速记录" };
+  const renamed = { workspace: "工作", project: "灵感2" };
+  const chosen = { workspace: "生活", project: "杂事" };
+  /** 设置里现在存到的项目 */
+  const settings = (t: typeof inbox) => () => Promise.resolve(t);
+  const deferred = () => {
+    let resolve!: () => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<void>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+
+  it("没在小窗里换过：用设置里现在的（弹出时读的还没回来、已经旧了也一样）", async () => {
+    const c = new QuickTargetChoice();
+    c.startLoad();
+    // 读设置的请求还没回来，项目在主窗口里改了名、设置跟着改了
+    expect(await c.forSave(settings(renamed))).toEqual(renamed);
+  });
+
+  it("在小窗里刚换了、还没存进设置：用换的；存好以后照常读设置", async () => {
+    const c = new QuickTargetChoice();
+    const save = deferred();
+    c.pick(chosen, save.promise);
+    expect(await c.forSave(settings(inbox))).toEqual(chosen);
+    save.resolve();
+    await tick();
+    expect(await c.forSave(settings(chosen))).toEqual(chosen);
+  });
+
+  it("换了没存上：仍用换的（小窗里显示的是它），重新弹出后按设置里的", async () => {
+    const c = new QuickTargetChoice();
+    const save = deferred();
+    c.pick(chosen, save.promise);
+    save.reject(new Error("写不了设置文件"));
+    await tick();
+    expect(await c.forSave(settings(inbox))).toEqual(chosen);
+    c.startLoad();
+    expect(await c.forSave(settings(inbox))).toEqual(inbox);
+  });
+
+  it("换了一个又换一个：前一个存好了也用后一个", async () => {
+    const c = new QuickTargetChoice();
+    const first = deferred();
+    c.pick(renamed, first.promise);
+    c.pick(chosen, new Promise(() => {}));
+    first.resolve();
+    await tick();
+    expect(await c.forSave(settings(renamed))).toEqual(chosen);
+  });
+
+  it("读设置的期间在小窗里换了、又开始读了：先前读回来的不显示", () => {
+    const c = new QuickTargetChoice();
+    const loaded = c.startLoad();
+    expect(loaded()).toBe(true);
+    const beforePick = c.startLoad();
+    c.pick(chosen, Promise.resolve());
+    expect(beforePick()).toBe(false);
+    const older = c.startLoad();
+    const newer = c.startLoad();
+    expect(older()).toBe(false);
+    expect(newer()).toBe(true);
   });
 });
 

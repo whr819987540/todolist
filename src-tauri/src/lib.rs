@@ -656,28 +656,23 @@ struct OpenTodo {
     todo_id: String,
 }
 
-/// 快速记录：第一行当标题、其余当正文，存到 target（不在时先建，并记成以后默认存到的地方）；
-/// 存好后藏起小窗、通知主窗口刷新，open 为 true 时在主窗口里打开它
+/// 快速记录：第一行当标题、其余当正文，存到 target（不在时先建）；存好后藏起小窗、通知主窗口刷新，
+/// open 为 true 时在主窗口里打开它。不动设置里存到哪里（那是换项目时 set_quick_capture_target 记的，改名、移动后跟着改）：
+/// 拿着改名前的旧目标来存时写回去，会把设置改回旧名字
 #[tauri::command]
 async fn quick_capture(
     app: AppHandle,
     store: State<'_, Store>,
-    settings: State<'_, SettingsStore>,
     text: String,
     target: QuickTarget,
     open: bool,
 ) -> Cmd<TodoSummary> {
     let todo = store.quick_capture(&target.workspace, &target.project, &text)?;
-    // 存成功了，名字都合法；记下规整过（去掉首尾空白）的
+    // 存成功了，名字都合法；在主窗口里打开时用规整过（去掉首尾空白）的
     let target = QuickTarget {
         workspace: store::normalize_name(&target.workspace, "工作区")?,
         project: store::normalize_project_path(&target.project)?,
     };
-    let mut next = settings.get();
-    if next.quick_capture_target != target {
-        next.quick_capture_target = target.clone();
-        let _ = settings.save(next);
-    }
     hide_quick_capture(app.clone());
     let _ = app.emit_to("main", "data-changed", ());
     if open {

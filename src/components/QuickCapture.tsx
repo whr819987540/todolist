@@ -8,6 +8,7 @@ import { api, errMsg } from "../api";
 import {
   matchTarget,
   parseTargetKey,
+  QuickTargetChoice,
   readDraft,
   submitKey,
   targetExists,
@@ -33,6 +34,8 @@ export default function QuickCapture({ onTheme }: { onTheme: (mode: ThemeMode) =
   const [saving, setSaving] = useState(false);
   const inputRef = useRef<TextAreaRef>(null);
   const savingRef = useRef(false);
+  // 保存时存到哪里：用设置里现在的，不用弹出时读的（可能还没读回来、已经旧了）
+  const [choice] = useState(() => new QuickTargetChoice());
 
   const focusInput = () => {
     (inputRef.current as InputRef | null)?.focus({ cursor: "end" });
@@ -40,16 +43,18 @@ export default function QuickCapture({ onTheme }: { onTheme: (mode: ThemeMode) =
 
   // 每次弹出时重新读：设置（主题、存到哪里、快捷键）可能在主窗口里改过，项目可能增删改名过
   const refresh = useCallback(async () => {
+    const fresh = choice.startLoad();
     try {
       const [info, projects] = await Promise.all([api.getSettings(), api.listProjects()]);
       onTheme(info.settings.theme);
-      setTarget(info.settings.quickCaptureTarget);
+      // 读的期间在小窗里换了的，以换的为准
+      if (fresh()) setTarget(info.settings.quickCaptureTarget);
       setShortcut(info.settings.quickCaptureShortcut);
       setList(projects);
     } catch (e) {
       message.error(errMsg(e));
     }
-  }, [onTheme, message]);
+  }, [onTheme, message, choice]);
 
   useEffect(() => {
     // refresh 里的 setState 都在 await 之后
@@ -78,12 +83,14 @@ export default function QuickCapture({ onTheme }: { onTheme: (mode: ThemeMode) =
   const changeTarget = (key: string) => {
     const t = parseTargetKey(key);
     setTarget(t);
-    api.setQuickCaptureTarget(t).catch((e) => message.error(errMsg(e)));
+    const saved = api.setQuickCaptureTarget(t);
+    choice.pick(t, saved);
+    saved.catch((e) => message.error(errMsg(e)));
     focusInput();
   };
 
   const save = async (open: boolean) => {
-    if (savingRef.current || !target) return;
+    if (savingRef.current) return;
     if (!text.trim()) {
       message.info("先写点什么再保存");
       focusInput();
@@ -92,7 +99,9 @@ export default function QuickCapture({ onTheme }: { onTheme: (mode: ThemeMode) =
     savingRef.current = true;
     setSaving(true);
     try {
-      await api.quickCapture(text, target, open);
+      const to = await choice.forSave(async () => (await api.getSettings()).settings.quickCaptureTarget);
+      setTarget(to);
+      await api.quickCapture(text, to, open);
       changeText("");
     } catch (e) {
       message.error(`保存失败：${errMsg(e)}`);

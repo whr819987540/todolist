@@ -63,6 +63,41 @@ export const targetExists = (list: readonly WorkspaceProjects[], t: QuickTarget)
 export const matchTarget = (input: string, option?: { title?: string }) =>
   !!option?.title?.toLowerCase().includes(input.trim().toLowerCase());
 
+/**
+ * 存到哪里（docs/requirements.md「快速记录」：改了就记住，工作区 / 项目改名、移动后跟着改）。小窗显示的是弹出时读的设置，
+ * 保存时不直接用它：读回来之前（或者主窗口那边改名、移动之后还没重新读）就按了 Enter，用的是旧名字，存过去会按旧名字
+ * 新建一个项目。保存时用设置里现在的；在小窗里刚换了、还没存进设置（或者没存上）的用换的这个。
+ * 弹出时读回来的设置，读的期间在小窗里换过、或者又开始读了的不用（读的是换之前的）
+ */
+export class QuickTargetChoice {
+  private seq = 0;
+  private picked: QuickTarget | null = null;
+
+  /** 弹出时开始重新读设置；返回的函数在读回来时调用，说读回来的要不要显示 */
+  startLoad(): () => boolean {
+    this.picked = null;
+    const mine = ++this.seq;
+    return () => mine === this.seq;
+  }
+
+  /** 在小窗里换了存到的项目；saved 是存进设置的请求，存好以后保存时照常读设置 */
+  pick(target: QuickTarget, saved: Promise<unknown>) {
+    this.seq++;
+    this.picked = target;
+    saved.then(
+      () => {
+        if (this.picked === target) this.picked = null;
+      },
+      () => {},
+    );
+  }
+
+  /** 保存时存到哪里：read 读设置里现在的 */
+  forSave(read: () => Promise<QuickTarget>): Promise<QuickTarget> {
+    return this.picked ? Promise.resolve(this.picked) : read();
+  }
+}
+
 type Key = Pick<KeyboardEvent, "key" | "shiftKey" | "ctrlKey" | "altKey" | "metaKey" | "isComposing">;
 
 /** 输入框里的按键：Enter 保存，Ctrl+Enter 保存并在主窗口里打开；Shift+Enter 换行、输入法组合中的 Enter 交给输入框 */

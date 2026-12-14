@@ -152,6 +152,31 @@ export default async function (t) {
   check("在设置「常规」里改存到哪里，小窗跟着变", (await state()).target === "收件箱 / 快速记录");
   await q.press("Escape");
 
+  // 改名后、小窗还没重新读设置就按了 Enter（在藏着的小窗里直接按，弹出时的重新读取还没发生）：存到改名后的项目，
+  // 不按旧名字新建一个，也不把设置改回旧名字
+  await m.invoke("rename_project", { workspace: "收件箱", name: "快速记录", newName: "随手记" });
+  await q.ev(`const i = document.querySelector(".quick-input"); i.focus();
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(i, "改名后马上存的");
+    i.dispatchEvent(new Event("input", { bubbles: true })); await sleep(100);
+    i.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true, cancelable: true })); return 1`);
+  const savedRenamed = () =>
+    t.exists("收件箱/随手记/.todos.json") && t.meta("收件箱", "随手记").some((x) => x.title === "改名后马上存的");
+  const savedOld = () =>
+    t.exists("收件箱/快速记录/.todos.json") && t.meta("收件箱", "快速记录").some((x) => x.title === "改名后马上存的");
+  await t.until(() => savedRenamed() || savedOld());
+  await t.sleep(300);
+  const afterRename = {
+    old: t.exists("收件箱/快速记录"),
+    saved: savedRenamed(),
+    target: (await m.invoke("get_settings")).settings.quickCaptureTarget,
+  };
+  check("小窗还没读到改名后的设置就保存：存到改名后的项目，不按旧名字新建，设置里也还是改名后的",
+    !afterRename.old && afterRename.saved && afterRename.target.workspace === "收件箱" && afterRename.target.project === "随手记", afterRename);
+  // 保存不改设置里存到哪里：那是换项目时记的
+  await q.invoke("quick_capture", { text: "存到别处的", target: { workspace: "生活", project: "购物" }, open: false });
+  const kept = (await m.invoke("get_settings")).settings.quickCaptureTarget;
+  check("保存到别的项目不改设置里存到哪里", kept.workspace === "收件箱" && kept.project === "随手记", kept);
+
   await m.invoke("set_theme", { theme: "dark" });
   await hotkey();
   check("切到深色后小窗也是深色", (await state()).dark === "dark");
