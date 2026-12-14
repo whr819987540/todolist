@@ -7,18 +7,26 @@ const LINK_NODES = new Set(["Link", "Image", "Autolink", "URL"]);
 
 const normalizeLabel = (s: string) => s.trim().replace(/\s+/g, " ").toLowerCase();
 
-/** 文中 [引用]: 地址 的定义 */
+/** 能套着 [引用]: 地址 的定义的块：引用、列表里写的定义同样对整篇正文有效（同 CommonMark） */
+const REFERENCE_CONTAINERS = new Set(["Document", "Blockquote", "BulletList", "OrderedList", "ListItem"]);
+
+/** 文中 [引用]: 地址 的定义；同名的有几个时用正文里最先写的 */
 function findReference(state: EditorState, label: string): string | null {
   const key = normalizeLabel(label);
-  for (let n = syntaxTree(state).topNode.firstChild; n; n = n.nextSibling) {
-    if (n.name !== "LinkReference") continue;
-    const l = n.getChild("LinkLabel");
-    const url = n.getChild("URL");
-    if (l && url && normalizeLabel(state.sliceDoc(l.from + 1, l.to - 1)) === key) {
-      return state.sliceDoc(url.from, url.to);
-    }
-  }
-  return null;
+  let found: string | null = null;
+  syntaxTree(state).iterate({
+    enter: (n) => {
+      if (found !== null) return false;
+      if (n.name !== "LinkReference") return REFERENCE_CONTAINERS.has(n.name);
+      const l = n.node.getChild("LinkLabel");
+      const url = n.node.getChild("URL");
+      if (l && url && normalizeLabel(state.sliceDoc(l.from + 1, l.to - 1)) === key) {
+        found = state.sliceDoc(url.from, url.to);
+      }
+      return false;
+    },
+  });
+  return found;
 }
 
 /** 链接（和图片）指向的地址：[文字](地址)、[文字][引用]、<地址>、裸网址，![说明](地址)、![说明][引用]；找不到时返回 null */

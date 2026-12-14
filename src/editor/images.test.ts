@@ -95,6 +95,15 @@ describe("正文里的图片地址", () => {
     expect(srcOf("![图][截图]\n\n[截图]: .assets/x/a.png")).toEqual({ kind: "local", path: ".assets/x/a.png" });
   });
 
+  it("引用、列表里写的 [引用]: 地址 也认，同名的用正文里最先写的（同 CommonMark）", () => {
+    const a = { kind: "local", path: ".assets/x/a.png" };
+    expect(srcOf("> ![图][截图]\n>\n> [截图]: .assets/x/a.png")).toEqual(a);
+    expect(srcOf("![图][截图]\n\n> [截图]: .assets/x/a.png")).toEqual(a);
+    expect(srcOf("- 列表\n\n  [截图]: .assets/x/a.png\n\n![截图]")).toEqual(a);
+    expect(srcOf("1. 一\n   > - [截图]: .assets/x/a.png\n\n![截图][]")).toEqual(a);
+    expect(srcOf("![图][截图]\n\n> [截图]: .assets/x/a.png\n\n[截图]: b.png")).toEqual(a);
+  });
+
   it("别的地址不支持", () => {
     expect(parseImageSrc("mailto:a@b.com")).toEqual({ kind: "unsupported" });
     expect(parseImageSrc("javascript:alert(1)")).toEqual({ kind: "unsupported" });
