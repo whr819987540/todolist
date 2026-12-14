@@ -214,7 +214,8 @@ pub fn unpack(data: &[u8]) -> Result<Settings> {
     file.take(MAX_SETTINGS_BYTES)
         .read_to_end(&mut buf)
         .map_err(|e| format!("读取压缩包失败：{e}"))?;
-    serde_json::from_slice(strip_bom(&buf)).map_err(|e| format!("备份里的设置文件内容无效：{e}"))
+    // 同读数据目录里的设置文件：有一项类型不对的，那一项用默认值，别的照样恢复
+    Settings::from_json(&buf).map(|(s, _)| s).map_err(|e| format!("备份里的设置文件内容无效：{e}"))
 }
 
 /// 从本地的备份包读出设置
@@ -334,6 +335,11 @@ mod tests {
         assert_eq!(unpack(&nested).unwrap().toggle_shortcut.as_deref(), Some("Ctrl+Alt+K"));
         assert!(unpack(&zip_with(&[("readme.txt", b"hi")])).unwrap_err().contains("没有找到"));
         assert!(unpack(&zip_with(&[(".settings.json", b"not json")])).unwrap_err().contains("内容无效"));
+        assert!(unpack(&zip_with(&[(".settings.json", b"[1]")])).unwrap_err().contains("内容无效"));
+        // 有一项类型不对（手改过、以后的版本改了这一项的写法）：那一项用默认值，别的照样恢复
+        let one_bad = zip_with(&[(".settings.json", br#"{"toggleShortcut":"Ctrl+Alt+K","editorFontSize":"big","theme":"dark"}"#)]);
+        let s = unpack(&one_bad).unwrap();
+        assert_eq!((s.toggle_shortcut.as_deref(), s.editor_font_size, s.theme), (Some("Ctrl+Alt+K"), 15, crate::settings::Theme::Dark));
         assert!(unpack(b"not a zip").unwrap_err().contains("不是有效的 zip"));
         // 待办数据的备份：即使工作区里碰巧有 .settings.json，也提示拿错了
         let data = zip_with(&[

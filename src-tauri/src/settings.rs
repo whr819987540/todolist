@@ -3,6 +3,7 @@
 //! 工作区只认子目录，这个文件不会被当成工作区。
 
 use crate::store::{atomic_write, normalize_name, normalize_project_path, strip_bom};
+use chrono::Local;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -240,6 +241,29 @@ impl FontArea {
 }
 
 impl Settings {
+    /// 从设置文件（设置备份包里的也是）的内容读出设置：一项一项地读，哪一项类型不对就那一项用默认值，别的照用
+    /// （整个一起读的话，一项不对就全读不出来、全部回到默认）。返回读出的设置和有没有读不了的项；
+    /// 整个不是 JSON 对象时为 Err
+    pub fn from_json(bytes: &[u8]) -> Result<(Settings, bool), String> {
+        use serde_json::{Map, Value};
+        let Value::Object(fields) = serde_json::from_slice(strip_bom(bytes)).map_err(|e| e.to_string())? else {
+            return Err("不是一个 JSON 对象".into());
+        };
+        let mut good = Map::new();
+        let mut bad = false;
+        for (key, value) in fields {
+            // 只有这一项的对象：别的项按缺的取默认值，读得出来就说明这一项没毛病（不认得的项读的时候本来就不管）
+            let alone = Value::Object(Map::from_iter([(key.clone(), value.clone())]));
+            if serde_json::from_value::<Settings>(alone).is_ok() {
+                good.insert(key, value);
+            } else {
+                bad = true;
+            }
+        }
+        let settings = serde_json::from_value(Value::Object(good)).map_err(|e| e.to_string())?;
+        Ok((settings, bad))
+    }
+
     pub fn shortcut(&self, action: ShortcutAction) -> Option<&str> {
         match action {
             ShortcutAction::ToggleWindow => self.toggle_shortcut.as_deref(),
@@ -345,20 +369,37 @@ pub fn parse_color(text: &str) -> Option<String> {
     (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| format!("#{}", hex.to_ascii_lowercase()))
 }
 
+/// 手改坏了的设置文件 path 留一份副本（文件名后面加 `.broken-年月日时分秒`），再换成读出来的 settings。
+/// 副本留不下来时不换，原文件不动（之后在软件里改设置时才会换掉）
+fn keep_broken_copy(path: &Path, settings: &Settings) {
+    let copy = path.with_file_name(format!("{SETTINGS_FILE}.broken-{}", Local::now().format("%Y%m%d%H%M%S")));
+    if fs::copy(path, &copy).is_ok() {
+        if let Ok(json) = serde_json::to_vec_pretty(settings) {
+            let _ = atomic_write(path, &json);
+        }
+    }
+}
+
 pub struct SettingsStore {
     path: PathBuf,
     current: Mutex<Settings>,
 }
 
 impl SettingsStore {
-    /// 文件不存在或内容损坏时使用默认设置
+    /// 读数据目录里的设置文件。没有（第一次用）、读不了（被别的程序占着等）、是空的时用默认设置，不动文件。
+    /// 手改坏了的：坏的那几项（类型不对；整个读不出来时是全部）用默认值，别的照用（见 Settings::from_json），
+    /// 原文件留一份副本 `.settings.json.broken-时间`（同 .todos.json 损坏时），再把读出来的写回去，下次启动不再留一份
     pub fn load(root: &Path) -> Self {
         let path = root.join(SETTINGS_FILE);
-        let mut current: Settings = fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice(strip_bom(&b)).ok())
-            .unwrap_or_default();
+        let bytes = fs::read(&path).ok().filter(|b| !String::from_utf8_lossy(strip_bom(b)).trim().is_empty());
+        let (mut current, bad) = match &bytes {
+            Some(b) => Settings::from_json(b).unwrap_or_else(|_| (Settings::default(), true)),
+            None => (Settings::default(), false),
+        };
         current.normalize();
+        if bad {
+            keep_broken_copy(&path, &current);
+        }
         Self {
             path,
             current: Mutex::new(current),
@@ -638,6 +679,84 @@ mod tests {
         let s = SettingsStore::load(&tmp.0).get();
         assert_eq!(s.toggle_shortcut.as_deref(), Some("Ctrl+Alt+Y"));
         assert!(s.edit_shortcuts.is_empty());
+    }
+
+    /// 数据目录里留下的设置文件副本（.settings.json.broken-时间）
+    fn broken_copies(root: &Path) -> Vec<PathBuf> {
+        let prefix = format!("{SETTINGS_FILE}.broken-");
+        fs::read_dir(root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .map(|e| e.path())
+            .collect()
+    }
+
+    /// docs/requirements.md「基础」：设置文件里手改坏的那一项（类型不对）用默认值，别的照用；原文件留一份副本
+    #[test]
+    fn a_bad_field_keeps_the_others_and_a_copy() {
+        let tmp = TempRoot::new("bad-field");
+        let original = "\u{feff}{\"toggleShortcut\":\"Ctrl+Alt+Y\",\"sidebarFontSize\":\"大\",\"theme\":\"dark\",\
+            \"autoSave\":1,\"editorFontSize\":18,\"quickCaptureShortcut\":null,\"autoBackupKeep\":-3,\"startupView\":\"lastPosition\"}";
+        fs::write(tmp.0.join(SETTINGS_FILE), original).unwrap();
+        let s = SettingsStore::load(&tmp.0).get();
+        assert_eq!(s.toggle_shortcut.as_deref(), Some("Ctrl+Alt+Y"));
+        assert_eq!(s.theme, Theme::Dark);
+        assert_eq!(s.editor_font_size, 18);
+        assert_eq!(s.quick_capture_shortcut, None);
+        assert_eq!(s.startup_view, StartupView::LastPosition);
+        // 坏的几项用默认值
+        assert_eq!(s.sidebar_font_size, 14);
+        assert!(!s.auto_save);
+        assert_eq!(s.auto_backup_keep, 10);
+        // 原文件原样留了一份
+        let copies = broken_copies(&tmp.0);
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(fs::read_to_string(&copies[0]).unwrap(), original);
+        // 设置文件换成了能读的（下次启动不再留一份），读出来和这次的一样
+        let (saved, bad) = Settings::from_json(&fs::read(tmp.0.join(SETTINGS_FILE)).unwrap()).unwrap();
+        assert!(!bad);
+        assert_eq!(saved.toggle_shortcut.as_deref(), Some("Ctrl+Alt+Y"));
+        assert_eq!(saved.theme, Theme::Dark);
+        assert_eq!(SettingsStore::load(&tmp.0).get().editor_font_size, 18);
+    }
+
+    /// 整个文件读不出来（不是 JSON、不是对象）：全部用默认值，原文件同样留一份
+    #[test]
+    fn an_unreadable_file_uses_defaults_and_keeps_a_copy() {
+        for (i, original) in ["不是 JSON", r#"{"toggleShortcut":"Ctrl+Alt+Y""#, "[1, 2]", r#""Ctrl+Alt+Y""#].into_iter().enumerate() {
+            let tmp = TempRoot::new(&format!("unreadable-{i}"));
+            fs::write(tmp.0.join(SETTINGS_FILE), original).unwrap();
+            let s = SettingsStore::load(&tmp.0).get();
+            assert_eq!(s.toggle_shortcut.as_deref(), Some("Ctrl+Alt+T"), "{original}");
+            let copies = broken_copies(&tmp.0);
+            assert_eq!(copies.len(), 1, "{original}");
+            assert_eq!(fs::read_to_string(&copies[0]).unwrap(), original);
+            assert!(Settings::from_json(&fs::read(tmp.0.join(SETTINGS_FILE)).unwrap()).is_ok_and(|(_, bad)| !bad));
+        }
+    }
+
+    /// 没有毛病的不留副本：缺的项（以前的版本）、不认得的项（以后的版本）、超出范围的数值、认不出的主题这类本来就照规矩换掉的；
+    /// 没有文件、空文件也不留
+    #[test]
+    fn good_files_leave_no_copy() {
+        let tmp = TempRoot::new("no-copy");
+        for content in [
+            r#"{"toggleShortcut":"Ctrl+Alt+Y"}"#,
+            r#"{"toggleShortcut":"Ctrl+Alt+Y","以后才有的":{"a":1}}"#,
+            r#"{"sidebarFontSize":3,"theme":"sepia","editShortcuts":"oops","quickCaptureTarget":"收件箱"}"#,
+            "",
+            "  \n",
+        ] {
+            fs::write(tmp.0.join(SETTINGS_FILE), content).unwrap();
+            SettingsStore::load(&tmp.0);
+            assert!(broken_copies(&tmp.0).is_empty(), "{content}");
+            assert_eq!(fs::read_to_string(tmp.0.join(SETTINGS_FILE)).unwrap(), content, "不动文件");
+        }
+        fs::remove_file(tmp.0.join(SETTINGS_FILE)).unwrap();
+        SettingsStore::load(&tmp.0);
+        assert!(broken_copies(&tmp.0).is_empty());
+        assert!(!tmp.0.join(SETTINGS_FILE).exists());
     }
 
     #[test]
