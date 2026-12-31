@@ -81,15 +81,25 @@ windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com"
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi"] }
 
+# 第三方依赖（300+ 个 crate）不生成调试符号，大幅缩小 target/debug 和 CI 缓存体积并加快 Windows 链接；
+# 主程序保留行号表（panic 堆栈仍有文件名和行号），本机需要完整变量调试时可设 CARGO_PROFILE_DEV_DEBUG=2
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
+# 用 ThinLTO + 多代码单元并行替代 Fat LTO + codegen-units = 1：体积和运行性能几乎不变，
+# release 链接阶段可利用多核大幅提速
 [profile.release]
-codegen-units = 1
-lto = true
+codegen-units = 16
+lto = "thin"
 opt-level = 3
 panic = "abort"
 strip = true
 
-# 本机测试用的快速构建（npm run build:fast）：优化级别同 release，但不做 LTO、多代码单元并行、增量编译，
+# 本机测试用的快速构建（npm run build:fast）：优化级别同 release，但不做 LTO、增量编译，
 # 二次构建快很多；产物在 target/release-fast/，不打安装包
 [profile.release-fast]
 inherits = "release"
