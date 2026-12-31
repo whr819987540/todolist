@@ -1,4 +1,7 @@
-# 每次 push、提 PR 时在 Windows 上检查：ESLint、前端单元测试、前端构建、Rust 单元测试
+# 每次 push、提 PR 时并行检查前端（Ubuntu）和 Rust（Windows）：
+# - frontend：ESLint、前端单元测试、前端构建（Linux 下 npm ci 和单测远快于 Windows）
+# - rust：Windows 上的 Rust 单元测试（不装 Node、不跑 npm ci）
+# - release-cache（仅 main）：按需预热并保活 Release 依赖缓存，供 release.yml（打 tag 时）复用
 name: CI
 
 on:
@@ -19,7 +22,7 @@ on:
       - ".vscode/**"
       - ".github/workflows/release.yml"
   # 每周两次在 main 上定时跑（北京时间周一、周四凌晨 2 点）：GitHub 会删掉 7 天没用过的缓存，main 隔得久了没跑，
-  # 新分支就拿不到 Rust 的编译缓存、要从头编 300 多个 crate（多 3 分钟）；顺便早点发现 Windows 机器、Rust 更新后的问题。
+  # 新分支和 release 就拿不到 Rust 编译缓存、要从头编 300 多个 crate；顺便早点发现镜像、Rust 更新后的问题。
   # 和 e2e.yml 一样，改的时候两边一起改
   schedule:
     - cron: "0 18 * * 0,3"
@@ -30,8 +33,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
-    runs-on: windows-latest
+  frontend:
+    name: frontend
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
 
@@ -39,19 +43,18 @@ jobs:
         with:
           # vitest 5 要 Node 22.12 以上（或 24）
           node-version: 24
-          cache: npm
 
-      - uses: dtolnay/rust-toolchain@stable
-
-      # 只在 main 上存：分支用 main 的（GitHub 的缓存按分支隔开，分支能读 main 的），不各存一份 500 多 MB，
-      # 免得占满仓库 10 GB 的缓存、把 main 的挤掉
-      - uses: Swatinem/rust-cache@v2
+      # 直接按 package-lock.json 缓存 node_modules，命中时跳过 npm ci
+      - name: 恢复 node_modules 缓存
+        id: nm
+        uses: actions/cache@v4
         with:
-          workspaces: src-tauri -> target
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          path: node_modules
+          key: node-modules-${{ runner.os }}-${{ runner.arch }}-node24-${{ hashFiles('package-lock.json') }}
 
       - name: 安装依赖
-        run: npm ci
+        if: steps.nm.outputs.cache-hit != 'true'
+        run: npm ci --prefer-offline --no-audit --no-fund
 
       - name: ESLint
         run: npm run lint
@@ -62,9 +65,149 @@ jobs:
       - name: 前端构建（tsc + vite build）
         run: npm run build
 
-      # 放在前端构建之后：tauri::generate_context! 在不是 dev 的构建（tauri build）里要把 frontendDist（../dist）
-      # 嵌进程序，dist 不在就编译失败。现在的 cargo test 是 dev 构建、用 devUrl，其实不读 dist，
-      # 但先构建好，免得以后换了构建方式（release、custom-protocol）时这一步莫名其妙地失败
+  rust:
+    name: rust
+    runs-on: windows-latest
+    steps:
+      # 临时 runner 上把工作目录、临时目录、Cargo 目录排除出 Defender 实时扫描，
+      # 减少解压缓存、编译链接和文件 IO 单元测试的额外开销
+      - name: 排除 Defender 扫描
+        shell: pwsh
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
+          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $cargoHome) | Where-Object { $_ }
+          try {
+            Add-MpPreference -ExclusionPath $paths -ErrorAction Stop
+          } catch {
+            Write-Warning "跳过 Defender 排除：$($_.Exception.Message)"
+          }
+
+      - uses: actions/checkout@v5
+
+      # 直接使用 windows-latest 镜像预装的 stable Rust，省去每次同步更新工具链的 15~20 秒，
+      # 也避免上游发新版而镜像未更新期间反复下载；探测到 lld-link 时替换默认 link.exe 加速链接
+      - name: 准备 Rust 环境与链接器
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+          $cmd = Get-Command lld-link -ErrorAction SilentlyContinue
+          if ($cmd) {
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "使用链接器：$($cmd.Source)"
+          } else {
+            $found = @(
+              "C:\Program Files\LLVM\bin\lld-link.exe",
+              "C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\Llvm\x64\bin\lld-link.exe"
+            ) | ForEach-Object { Get-Item $_ -ErrorAction SilentlyContinue } | Select-Object -First 1 -ExpandProperty FullName
+            if ($found) {
+              "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$found" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              Write-Host "使用链接器：$found"
+            } else {
+              Write-Host "未找到 lld-link，使用默认 MSVC link.exe"
+            }
+          }
+
+      # 只在 main 上存：分支用 main 的（GitHub 的缓存按分支隔开，分支能读 main 的），不各存一份，
+      # 免得占满仓库 10 GB 的缓存、把 main 的挤掉
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # cargo test --lib 覆盖全部 228 个单元测试，跳过空的 main.rs 测试二进制链接与 doc-tests；
+      # 本地缓存齐全时用 --offline 跳过每次启动连 crates.io 检查稀疏索引
       - name: Rust 单元测试
         working-directory: src-tauri
-        run: cargo test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo fetch --locked --offline *>$null
+          $offline = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = 'Stop'
+          if ($offline) {
+            Write-Host "本地缓存齐全，使用 --offline"
+            cargo test --lib --offline
+          } else {
+            cargo test --lib
+          }
+
+  # GitHub Actions 里 tag 触发的 release.yml 只能读取 main（默认分支）的缓存，无法跨 tag 互相读取；
+  # 这里只在 main 上按需维护一份 Release 第三方依赖缓存（prefix-key 与 release.yml 一致）：
+  # - 日常 push 且 Cargo.lock / Cargo.toml 未变时，lookup-only 命中即结束（几秒钟，不拖慢 CI）
+  # - 依赖变化或首次建立时，只编 --release --lib 预热依赖缓存（rust-cache 保存前会清理主程序自身产物）
+  # - 每周两次 schedule 真正恢复一次刷新 7 天有效期，防止缓存过期
+  release-cache:
+    name: release-cache
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    steps:
+      - name: 排除 Defender 扫描
+        shell: pwsh
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
+          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $cargoHome) | Where-Object { $_ }
+          try {
+            Add-MpPreference -ExclusionPath $paths -ErrorAction Stop
+          } catch {
+            Write-Warning "跳过 Defender 排除：$($_.Exception.Message)"
+          }
+
+      - uses: actions/checkout@v5
+
+      - name: 准备 Rust 环境与链接器
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+          $cmd = Get-Command lld-link -ErrorAction SilentlyContinue
+          if ($cmd) {
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "使用链接器：$($cmd.Source)"
+          } else {
+            $found = @(
+              "C:\Program Files\LLVM\bin\lld-link.exe",
+              "C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\Llvm\x64\bin\lld-link.exe"
+            ) | ForEach-Object { Get-Item $_ -ErrorAction SilentlyContinue } | Select-Object -First 1 -ExpandProperty FullName
+            if ($found) {
+              "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$found" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              Write-Host "使用链接器：$found"
+            } else {
+              Write-Host "未找到 lld-link，使用默认 MSVC link.exe"
+            }
+          }
+
+      - name: 检查 Release 依赖缓存是否已存在
+        id: check-cache
+        if: github.event_name != 'schedule'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          prefix-key: v0-rust-release
+          add-job-id-key: false
+          lookup-only: true
+
+      - name: 恢复或保存 Release 依赖缓存
+        id: rust-cache
+        if: github.event_name == 'schedule' || steps.check-cache.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          prefix-key: v0-rust-release
+          add-job-id-key: false
+          save-if: true
+
+      # tauri::generate_context! 在 release 下会检查 frontendDist（../dist）存在，放空占位即可；
+      # Swatinem/rust-cache 保存前会移除 todo-list 自身产物，只保留 300+ 个第三方依赖的编译结果
+      - name: 预编译 Release 第三方依赖
+        if: (github.event_name == 'schedule' || steps.check-cache.outputs.cache-hit != 'true') && steps.rust-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Set-Content -Path dist/index.html -Value "" -NoNewline
+          Push-Location src-tauri
+          try {
+            cargo build --release --lib
+          } finally {
+            Pop-Location
+          }
