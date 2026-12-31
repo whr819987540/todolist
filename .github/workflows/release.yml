@@ -34,6 +34,23 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - name: 排除 Defender 扫描
+        shell: pwsh
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            $env:RUNNER_TEMP,
+            $cargoHome,
+            "$env:LOCALAPPDATA\npm-cache",
+            "$env:APPDATA\npm-cache"
+          ) | Where-Object { $_ }
+          try {
+            Add-MpPreference -ExclusionPath $paths -ErrorAction Stop
+          } catch {
+            Write-Warning "跳过 Defender 排除：$($_.Exception.Message)"
+          }
+
       # 只认 tag：手动运行时填的不是 tag（比如分支名）在这里就失败。拿全部历史和 tag：更新说明列出和上一个 tag 之间的提交
       - uses: actions/checkout@v5
         with:
@@ -43,7 +60,6 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 24
-          cache: npm
 
       # tag 是版本号（v1.2.3 或 1.2.3）时要和安装包的版本号（tauri.conf.json）一致，忘了改版本号就打 tag 时不发布
       - name: 检查版本号
@@ -55,19 +71,63 @@ jobs:
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
 
-      - uses: dtolnay/rust-toolchain@stable
+      # 与 ci.yml 的 release-cache 使用相同的预装 stable Rust 和 lld-link 探测，确保依赖缓存键完全一致
+      - name: 准备 Rust 环境与链接器
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+          $cmd = Get-Command lld-link -ErrorAction SilentlyContinue
+          if ($cmd) {
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "使用链接器：$($cmd.Source)"
+          } else {
+            $found = @(
+              "C:\Program Files\LLVM\bin\lld-link.exe",
+              "C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\Llvm\x64\bin\lld-link.exe"
+            ) | ForEach-Object { Get-Item $_ -ErrorAction SilentlyContinue } | Select-Object -First 1 -ExpandProperty FullName
+            if ($found) {
+              "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$found" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              Write-Host "使用链接器：$found"
+            } else {
+              Write-Host "未找到 lld-link，使用默认 MSVC link.exe"
+            }
+          }
+
+      # 复用 main 上 ci.yml（release-cache）预热好的第三方依赖缓存；todo-list 主程序本身始终从头编译。
+      # tag 作用域下保存的缓存无法跨 tag 读取，这里只读不存
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          prefix-key: v0-rust-release
+          add-job-id-key: false
+          save-if: false
+
+      # 复用 main 上 e2e.yml 保存的 Windows node_modules 缓存，命中时跳过 1 分钟的 npm ci
+      - name: 恢复 node_modules 缓存
+        id: nm
+        uses: actions/cache/restore@v4
+        with:
+          path: node_modules
+          key: node-modules-${{ runner.os }}-${{ runner.arch }}-node24-${{ hashFiles('package-lock.json') }}
 
       - name: 安装依赖
-        run: npm ci
+        if: steps.nm.outputs.cache-hit != 'true'
+        run: npm ci --prefer-offline --no-audit --no-fund
 
-      # 和 npm run release 一样用 release profile；不用编译缓存，每次从头编。
+      # 和 npm run release 一样用 release profile（ThinLTO），第三方依赖复用上方缓存、主程序从头编译。
       # 同时给安装包签名（自动更新只装签过名的，私钥在仓库的 Secrets 里，见 README.md「发布到 GitHub」）：
       # 只在这里打开 createUpdaterArtifacts，本机打包不用私钥
       - name: 打包
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: npm run tauri build -- --config '{"bundle":{"createUpdaterArtifacts":true}}'
+        run: |
+          if cargo fetch --manifest-path src-tauri/Cargo.toml --locked --offline >/dev/null 2>&1; then
+            echo "本地缓存齐全，启用 CARGO_NET_OFFLINE=true"
+            export CARGO_NET_OFFLINE=true
+          fi
+          npm run tauri build -- --config '{"bundle":{"createUpdaterArtifacts":true}}'
 
       # 更新说明：和上一个 tag 之间的新功能、修正（feat / fix / perf 的提交说明，只改测试、CI、文档、构建的不算），
       # release 的说明和软件里的更新提示都用它
