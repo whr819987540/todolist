@@ -9,7 +9,8 @@ export default async function (t) {
   const main = () => win.windows().main;
 
   let w = main();
-  check("正常启动（不带 --autostart）显示主窗口，图标不是系统默认的", w?.visible && win.icons().every((h) => h > 0), { w, icons: win.icons() });
+  const mainIcons = win.icons();
+  check("正常启动（不带 --autostart）显示主窗口，图标和窗口类图标都不是系统默认的", w?.visible && mainIcons.length === 4 && mainIcons.every((h) => h > 0), { w, icons: mainIcons });
 
   // 最大化后退出，开机自启（只在托盘里）
   win.show(MAXIMIZE);
@@ -32,7 +33,8 @@ export default async function (t) {
   win.hotkey(t.TEST_KEYS.toggle.split("+").pop());
   await t.sleep(1000);
   w = main();
-  check("开机自启后第一次显示主窗口时恢复最大化", w.visible && w.max, w);
+  const shownIcons = win.icons();
+  check("开机自启后第一次显示主窗口时恢复最大化，图标和窗口类图标都不是系统默认的", w.visible && w.max && shownIcons.length === 4 && shownIcons.every((h) => h > 0), { w, icons: shownIcons });
   win.show(RESTORE);
   await t.sleep(500);
 

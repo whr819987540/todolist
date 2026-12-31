@@ -54,7 +54,8 @@ base64 = "0.22"
 # 脚注的名字同 pulldown-cmark 一样不分大小写地比（Unicode 的大小写折叠），pulldown-cmark 本来就依赖它
 unicase = "2"
 
-# 给窗口补设大图标（见 lib.rs set_window_icons）；启动时清理导出 PDF 的临时文件，看写它的进程还在不在（lib.rs process_running）；
+# 给窗口补设窗口类图标和大小图标、更新后刷新 exe 外壳图标缓存（见 lib.rs set_window_icons / notify_exe_icon_updated）；
+# 启动时清理导出 PDF 的临时文件，看写它的进程还在不在（lib.rs process_running）；
 # 读当前虚拟桌面时要这个进程的会话号（lib.rs current_desktop_ids）；恢复待办数据前看数据目录所在的盘还剩多少（data_backup.rs free_space）
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
@@ -64,6 +65,7 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_RemoteDesktop",
   "Win32_System_Threading",
   "Win32_UI_HiDpi",
+  "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
 # 读 Windows 的代理设置（见 webdav.rs proxy）
@@ -74,6 +76,10 @@ windows-core = "0.61"
 # 主窗口在别的虚拟桌面上时挪到当前桌面（lib.rs move_to_current_desktop）：IVirtualDesktopManager；
 # 版本和 Tauri 用的一致，WebviewWindow::hwnd() 给的 HWND 才是同一个类型
 windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
+
+# 单元测试里注册临时 Win32 窗口类（WNDCLASSEXW）验证 apply_icons_to_hwnd
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi"] }
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]

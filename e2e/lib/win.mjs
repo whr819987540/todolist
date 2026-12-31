@@ -43,7 +43,7 @@ export function windows(pid) {
 export const showWindow = (pid, cmd, title = MAIN_TITLE) => win("show", { ProcId: pid, Title: title, Cmd: cmd });
 /** 点窗口右上角的关闭按钮（WM_CLOSE） */
 export const closeWindow = (pid, title = MAIN_TITLE) => win("close", { ProcId: pid, Title: title });
-/** 窗口的大图标、小图标句柄 */
+/** 窗口的大图标、小图标及窗口类大、小图标句柄（ICON_BIG、ICON_SMALL、GCLP_HICON、GCLP_HICONSM） */
 export const icons = (pid, title = MAIN_TITLE) => win("icons", { ProcId: pid, Title: title }).split(" ").map(Number);
 /** 模拟按下全局快捷键 Ctrl+Alt+key（key 是一个字母） */
 export const hotkey = (pid, key) => win("hotkey", { ProcId: pid, Key: key });

@@ -3,7 +3,7 @@
 #   windows     列出进程的顶层窗口：标题|可见|最大化|最小化|前台|扩展样式
 #   show        对标题为 Title 的窗口 ShowWindow(Cmd)：3 最大化、9 还原、6 最小化
 #   close       给标题为 Title 的窗口发 WM_CLOSE（等于点右上角的关闭按钮）
-#   icons       标题为 Title 的窗口的大图标、小图标句柄（0 表示没有，会显示系统默认图标）
+#   icons       标题为 Title 的窗口的大图标、小图标及窗口类大、小图标句柄（0 表示没有，会显示系统默认图标）
 #   hotkey      模拟按下全局快捷键 Ctrl+Alt+Key：给进程的 global_hotkey_app 窗口发 WM_HOTKEY（不经过键盘，
 #               不会把按键送到别的程序）。global-hotkey 的 id = (modifiers << 16) | Code 序号，Ctrl+Alt = 0x9，KeyA = 19
 #   free        Ctrl+Alt+Key 现在有没有被占着：能注册说明没人占（马上放开）；Hold > 0 时占住这么多秒（模拟别的程序占用）
@@ -48,6 +48,9 @@ public class E2E {
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int i);
+  [DllImport("user32.dll", EntryPoint="GetClassLongPtrW")] public static extern IntPtr GetClassLongPtr64(IntPtr h, int i);
+  [DllImport("user32.dll", EntryPoint="GetClassLongW")] public static extern IntPtr GetClassLong32(IntPtr h, int i);
+  public static IntPtr ClassLong(IntPtr h, int i) { return IntPtr.Size == 8 ? GetClassLongPtr64(h, i) : GetClassLong32(h, i); }
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
@@ -95,7 +98,7 @@ switch ($Action) {
   "close" { $h = TauriWindow; if ($h -ne [IntPtr]::Zero) { [void][E2E]::PostMessage($h, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) } }
   "icons" {
     $h = TauriWindow
-    "{0} {1}" -f [E2E]::SendMessage($h, 0x7F, [IntPtr]1, [IntPtr]0), [E2E]::SendMessage($h, 0x7F, [IntPtr]0, [IntPtr]0)
+    "{0} {1} {2} {3}" -f [E2E]::SendMessage($h, 0x7F, [IntPtr]1, [IntPtr]0), [E2E]::SendMessage($h, 0x7F, [IntPtr]0, [IntPtr]0), [E2E]::ClassLong($h, -14), [E2E]::ClassLong($h, -34)
   }
   "hotkey" {
     $h = [E2E]::Find($ProcId, "global_hotkey_app", $null)

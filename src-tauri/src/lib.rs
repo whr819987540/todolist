@@ -851,6 +851,8 @@ fn current_desktop_ids() -> Vec<windows::core::GUID> {
 
 fn present_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
+        #[cfg(windows)]
+        set_window_icons(&w);
         if hidden_at_start().take().is_some() {
             let _ = w.restore_state(StateFlags::MAXIMIZED);
         }
@@ -957,34 +959,160 @@ fn set_tray_visible(app: &AppHandle, visible: bool) {
 
 // ----- 窗口图标 -----
 
-/// Tauri 只给窗口设了小图标（ICON_SMALL），大图标和窗口类图标都是空的，
-/// Alt+Tab、任务栏缩略图等用大图标的地方就会显示系统默认图标。
-/// 这里从 exe 资源里（tauri-build 以 ID 32512 嵌入的 icon.ico）按当前 DPI 取合适尺寸，大小图标都补上。
-/// 软件建的窗口都要调：主窗口（setup）、快速记录小窗（quick_window）、导出 PDF 退回打印对话框时显示出来的窗口
-/// （show_print_dialog）。在主线程上设：后两个在别的线程里建，不跨线程 SendMessage 等主线程
+/// exe 里 tauri-build 以资源 ID 32512 嵌入的 icon.ico
+#[cfg(windows)]
+const APP_ICON_RESOURCE_ID: usize = 32512;
+
+/// 按像素尺寸缓存从 exe 资源加载出来的 HICON（进程生命周期内常驻、不销毁）：
+/// 既避免反复 LoadImageW 泄漏句柄，又保证挂在窗口类（GCLP_HICON / GCLP_HICONSM）上给同类窗口共用的句柄不悬空；
+/// 不用 LR_SHARED 是因为 Windows 对同一资源 ID 的共享缓存不区分尺寸，大 / 小图标和不同 DPI 会互相串用
+#[cfg(windows)]
+struct IconCache(Mutex<std::collections::HashMap<i32, isize>>);
+
+#[cfg(windows)]
+impl IconCache {
+    fn new() -> Self {
+        Self(Mutex::new(std::collections::HashMap::new()))
+    }
+
+    fn get_or_load(
+        &self,
+        size: i32,
+        load: impl FnOnce(i32) -> windows_sys::Win32::UI::WindowsAndMessaging::HICON,
+    ) -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&handle) = guard.get(&size) {
+            return handle as windows_sys::Win32::UI::WindowsAndMessaging::HICON;
+        }
+        let icon = load(size);
+        if !icon.is_null() {
+            guard.insert(size, icon as isize);
+        }
+        icon
+    }
+}
+
+#[cfg(windows)]
+fn load_cached_app_icon(size: i32) -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{LoadImageW, IMAGE_ICON, LR_DEFAULTCOLOR};
+
+    static CACHE: OnceLock<IconCache> = OnceLock::new();
+    CACHE.get_or_init(IconCache::new).get_or_load(size, |s| unsafe {
+        let module = GetModuleHandleW(std::ptr::null());
+        LoadImageW(module, APP_ICON_RESOURCE_ID as *const u16, IMAGE_ICON, s, s, LR_DEFAULTCOLOR)
+    })
+}
+
+/// 按窗口所在屏幕的 DPI 取大 / 小图标的目标像素尺寸；问不出来时退回系统默认尺寸或兜底值
+#[cfg(windows)]
+fn icon_metric_for_hwnd(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    metric: windows_sys::Win32::UI::WindowsAndMessaging::SYSTEM_METRICS_INDEX,
+    fallback: i32,
+) -> i32 {
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics;
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        let size = if dpi > 0 { GetSystemMetricsForDpi(metric, dpi) } else { 0 };
+        if size > 0 {
+            return size;
+        }
+        let default = GetSystemMetrics(metric);
+        if default > 0 { default } else { fallback }
+    }
+}
+
+#[cfg(all(windows, target_pointer_width = "64"))]
+unsafe fn set_class_icon(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    index: windows_sys::Win32::UI::WindowsAndMessaging::GET_CLASS_LONG_INDEX,
+    icon: windows_sys::Win32::UI::WindowsAndMessaging::HICON,
+) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetClassLongPtrW;
+    SetClassLongPtrW(hwnd, index, icon as isize);
+}
+
+#[cfg(all(windows, target_pointer_width = "32"))]
+unsafe fn set_class_icon(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    index: windows_sys::Win32::UI::WindowsAndMessaging::GET_CLASS_LONG_INDEX,
+    icon: windows_sys::Win32::UI::WindowsAndMessaging::HICON,
+) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetClassLongW;
+    SetClassLongW(hwnd, index, icon as isize as i32);
+}
+
+/// 同时补齐窗口类图标（GCLP_HICON / GCLP_HICONSM）和窗口图标（WM_SETICON 的 ICON_BIG / ICON_SMALL）。
+/// Tauri / tao 注册窗口类时 hIcon 和 hIconSm 都是空的，创建窗口时又只设了小图标（ICON_SMALL）、把大图标
+/// （ICON_BIG）清成 0：自动更新覆盖 exe 后的冷启动或主线程正忙时，Explorer 经 WM_GETICON 问不到或超时就会
+/// 退回查窗口类图标，窗口类图标也为空时就会在任务栏上显示系统默认图标（IDI_APPLICATION）并一直缓存。
+/// 四处全部设好之后，即使冷启动时 WM_GETICON 超时，Explorer 也能直接从窗口类图标拿到应用图标
+#[cfg(windows)]
+fn apply_icons_to_hwnd_with(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    mut load: impl FnMut(i32) -> windows_sys::Win32::UI::WindowsAndMessaging::HICON,
+) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SendMessageW, GCLP_HICON, GCLP_HICONSM, ICON_BIG, ICON_SMALL, SM_CXICON, SM_CXSMICON,
+        WM_SETICON,
+    };
+    let big_size = icon_metric_for_hwnd(hwnd, SM_CXICON, 32);
+    let small_size = icon_metric_for_hwnd(hwnd, SM_CXSMICON, 16);
+    let big = load(big_size);
+    let small = load(small_size);
+    unsafe {
+        if !big.is_null() {
+            set_class_icon(hwnd, GCLP_HICON, big);
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, big as isize);
+        }
+        if !small.is_null() {
+            set_class_icon(hwnd, GCLP_HICONSM, small);
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small as isize);
+        }
+    }
+    !big.is_null() && !small.is_null()
+}
+
+#[cfg(windows)]
+fn apply_icons_to_hwnd(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    apply_icons_to_hwnd_with(hwnd, load_cached_app_icon)
+}
+
+/// 在主线程上给窗口补齐窗口类图标和窗口大、小图标（见 apply_icons_to_hwnd）。
+/// 软件建的窗口都要调：主窗口（setup、消息循环跑起来后再补一次、present_main_window）、快速记录小窗
+/// （quick_window）、导出 PDF 退回打印对话框时显示出来的窗口（show_print_dialog）。
+/// 后两个在别的线程里建，排到主线程上设，不跨线程 SendMessage 等主线程
 #[cfg(windows)]
 fn set_window_icons(window: &tauri::WebviewWindow) {
-    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXICON,
-        SM_CXSMICON, WM_SETICON,
-    };
     let Ok(hwnd) = window.hwnd() else { return };
     // HWND 是裸指针，不能直接带进主线程上执行的闭包
     let raw = hwnd.0 as isize;
-    let _ = window.run_on_main_thread(move || unsafe {
-        let hwnd = raw as windows_sys::Win32::Foundation::HWND;
-        let dpi = GetDpiForWindow(hwnd);
-        let module = GetModuleHandleW(std::ptr::null());
-        for (kind, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
-            let size = GetSystemMetricsForDpi(metric, dpi);
-            let icon = LoadImageW(module, 32512usize as *const u16, IMAGE_ICON, size, size, LR_DEFAULTCOLOR);
-            if !icon.is_null() {
-                SendMessageW(hwnd, WM_SETICON, kind as usize, icon as isize);
-            }
-        }
+    let _ = window.run_on_main_thread(move || {
+        apply_icons_to_hwnd(raw as windows_sys::Win32::Foundation::HWND);
     });
+}
+
+/// 自动更新或重装覆盖 exe 后，只针对当前 exe 路径通知 Windows 外壳刷新图标缓存（SHCNE_UPDATEITEM，
+/// 不用 SHCNE_ASSOCCHANGED 以免桌面闪烁；带 SHCNF_FLUSHNOWAIT 不阻塞启动）
+#[cfg(windows)]
+fn notify_exe_icon_updated() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{
+        SHChangeNotify, SHCNE_UPDATEITEM, SHCNF_FLUSHNOWAIT, SHCNF_PATHW,
+    };
+    let Ok(exe) = std::env::current_exe() else { return };
+    let wide: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    unsafe {
+        SHChangeNotify(
+            SHCNE_UPDATEITEM as i32,
+            SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
+            wide.as_ptr().cast(),
+            std::ptr::null(),
+        );
+    }
 }
 
 // ----- 全局快捷键 -----
@@ -1975,9 +2103,9 @@ fn show_print_dialog(window: &WebviewWindow, html: &Path) -> Cmd<()> {
     });
     let _ = window.set_title("导出 PDF：在打印对话框里选「另存为 PDF」，存好后关掉这个窗口");
     let _ = window.set_skip_taskbar(false);
-    // 显示在任务栏、Alt+Tab 里：同主窗口补上大图标，不然那里是系统默认的图标
-    set_window_icons(window);
     place_print_window(window);
+    // 显示在任务栏、Alt+Tab 里：挪到目标屏幕后再按该屏幕的 DPI 补齐窗口类图标和大小图标，再显示
+    set_window_icons(window);
     window.show().map_err(|e| format!("无法打开打印对话框：{e}"))?;
     let _ = window.set_focus();
     window.eval("print()").map_err(|e| format!("无法打开打印对话框：{e}"))
@@ -2484,19 +2612,6 @@ pub fn run() {
             setup_tray(app)?;
             start_auto_backup(app.handle());
             start_update_checks(app.handle());
-            // 启动后过一会儿（不和主窗口抢启动时间）先把快速记录小窗建好，第一次按快捷键时不用等它加载；
-            // 清掉以前导出 PDF 时留在临时文件夹里的临时文件；软件回收站里放了超过 30 天的移到系统回收站
-            let handle = app.handle().clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(3));
-                sweep_temp_htmls();
-                // 移不走的（有文件被占用等）原样留着、不记下移走的时间，下次启动再试
-                match handle.state::<Store>().purge_expired(RECYCLE_KEEP_DAYS) {
-                    Ok(r) => r.errors.iter().for_each(|e| eprintln!("回收站里放满 30 天的没能移到系统回收站：{e}")),
-                    Err(e) => eprintln!("回收站里放满 30 天的没能移到系统回收站：{e}"),
-                }
-                quick_window(&handle);
-            });
             // 主窗口一开始是隐藏的（tauri.conf.json 里 visible: false）：开机自启、设置了只在托盘里时不显示
             let hidden = !just_updated && autostart::launched_at_login(std::env::args()) && settings_hidden;
             if let Some(w) = app.get_webview_window("main") {
@@ -2511,6 +2626,31 @@ pub fn run() {
                     let _ = w.set_focus();
                 }
             }
+            // 后台线程里先通知 Windows 外壳刷新当前 exe 的图标缓存（自动更新覆盖 exe 后避免任务栏缓存默认图标），
+            // 再经 run_on_main_thread 排到 Win32 消息循环真正跑起来之后再同步一次主窗口图标（冷启动忙时补刷任务栏，
+            // 同时按 restore_state 挪到目标屏幕后的 DPI 更新）；然后等 3 秒（不和主窗口抢启动时间）再清理临时文件、
+            // 处理软件回收站里放了超过 30 天的，以及预先建好快速记录小窗
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                #[cfg(windows)]
+                {
+                    notify_exe_icon_updated();
+                    let h = handle.clone();
+                    let _ = handle.run_on_main_thread(move || {
+                        if let Some(w) = h.get_webview_window("main") {
+                            set_window_icons(&w);
+                        }
+                    });
+                }
+                std::thread::sleep(Duration::from_secs(3));
+                sweep_temp_htmls();
+                // 移不走的（有文件被占用等）原样留着、不记下移走的时间，下次启动再试
+                match handle.state::<Store>().purge_expired(RECYCLE_KEEP_DAYS) {
+                    Ok(r) => r.errors.iter().for_each(|e| eprintln!("回收站里放满 30 天的没能移到系统回收站：{e}")),
+                    Err(e) => eprintln!("回收站里放满 30 天的没能移到系统回收站：{e}"),
+                }
+                quick_window(&handle);
+            });
             Ok(())
         })
         // 点窗口的关闭按钮（和按「显示 / 隐藏主窗口」的快捷键藏起来，见 toggle_main_window）只隐藏到托盘，
@@ -2657,5 +2797,167 @@ mod tests {
         }
         // 启动时还没有记过：不改
         assert_eq!(with_window_state(Some(written), "main", serde_json::Value::Null), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn apply_icons_to_hwnd_sets_window_and_class_big_and_small_icons() {
+        use super::{apply_icons_to_hwnd_with, icon_metric_for_hwnd, IconCache};
+        use std::os::windows::ffi::OsStrExt;
+        use std::path::Path;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        #[cfg(target_pointer_width = "64")]
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetClassLongPtrW;
+        #[cfg(target_pointer_width = "32")]
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetClassLongW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, LoadImageW,
+            RegisterClassExW, SendMessageW, UnregisterClassW, GCLP_HICON, GCLP_HICONSM,
+            GET_CLASS_LONG_INDEX, HICON, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR,
+            LR_LOADFROMFILE, SM_CXICON, SM_CXSMICON, WM_GETICON, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+        };
+
+        unsafe extern "system" fn wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        #[cfg(target_pointer_width = "64")]
+        unsafe fn get_class_icon(hwnd: HWND, index: GET_CLASS_LONG_INDEX) -> usize {
+            GetClassLongPtrW(hwnd, index)
+        }
+
+        #[cfg(target_pointer_width = "32")]
+        unsafe fn get_class_icon(hwnd: HWND, index: GET_CLASS_LONG_INDEX) -> usize {
+            GetClassLongW(hwnd, index) as usize
+        }
+
+        // tauri-build 2.6.3 的 tauri-winres::compile 只把 32512 资源链进二进制目标（由 E2E 的
+        // startup / quick 套件在真实 todo-list.exe 上验证），单元测试 exe 里直接读 icons/icon.ico
+        let ico_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("icons").join("icon.ico");
+        let wide_ico: Vec<u16> = ico_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let cache = IconCache::new();
+        let load_calls = std::cell::Cell::new(0usize);
+        let mut load_from_ico = |size: i32| {
+            cache.get_or_load(size, |s| {
+                load_calls.set(load_calls.get() + 1);
+                unsafe {
+                    LoadImageW(
+                        std::ptr::null_mut(),
+                        wide_ico.as_ptr(),
+                        IMAGE_ICON,
+                        s,
+                        s,
+                        LR_LOADFROMFILE | LR_DEFAULTCOLOR,
+                    )
+                }
+            })
+        };
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let class_name: Vec<u16> = format!("TodoListIconTestClass_{}_{nonce}\0", std::process::id())
+            .encode_utf16()
+            .collect();
+        let title: Vec<u16> = "TodoList Icon Test\0".encode_utf16().collect();
+
+        unsafe {
+            let hinstance = GetModuleHandleW(std::ptr::null());
+            assert!(!hinstance.is_null(), "GetModuleHandleW 应该成功");
+            let class = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: hinstance,
+                lpszClassName: class_name.as_ptr(),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassExW(&class), 0, "RegisterClassExW 应该成功");
+
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                200,
+                100,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinstance,
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "CreateWindowExW 应该建出隐藏测试窗口");
+
+            assert_eq!(get_class_icon(hwnd, GCLP_HICON), 0);
+            assert_eq!(get_class_icon(hwnd, GCLP_HICONSM), 0);
+            assert_eq!(SendMessageW(hwnd, WM_GETICON, ICON_BIG as usize, 0), 0);
+            assert_eq!(SendMessageW(hwnd, WM_GETICON, ICON_SMALL as usize, 0), 0);
+
+            assert!(
+                apply_icons_to_hwnd_with(hwnd, &mut load_from_ico),
+                "icons/icon.ico 应能按当前 DPI 加载出大小图标"
+            );
+
+            let class_big = get_class_icon(hwnd, GCLP_HICON);
+            let class_small = get_class_icon(hwnd, GCLP_HICONSM);
+            let win_big = SendMessageW(hwnd, WM_GETICON, ICON_BIG as usize, 0) as usize;
+            let win_small = SendMessageW(hwnd, WM_GETICON, ICON_SMALL as usize, 0) as usize;
+            let distinct_sizes = icon_metric_for_hwnd(hwnd, SM_CXICON, 32)
+                != icon_metric_for_hwnd(hwnd, SM_CXSMICON, 16);
+
+            assert_ne!(class_big, 0, "GCLP_HICON 必须设好");
+            assert_ne!(class_small, 0, "GCLP_HICONSM 必须设好");
+            assert_eq!(win_big, class_big, "ICON_BIG 应与 GCLP_HICON 一致");
+            assert_eq!(win_small, class_small, "ICON_SMALL 应与 GCLP_HICONSM 一致");
+            if distinct_sizes {
+                assert_ne!(class_big, class_small, "大、小图标应按各自尺寸分别加载，不互相串用");
+            }
+            let calls_after_first = load_calls.get();
+            assert_eq!(calls_after_first, if distinct_sizes { 2 } else { 1 });
+
+            // 重复调用复用按尺寸缓存的句柄，不再触发 LoadImageW，也不泄漏、不变换
+            assert!(apply_icons_to_hwnd_with(hwnd, &mut load_from_ico));
+            assert_eq!(load_calls.get(), calls_after_first, "重复调用应命中缓存");
+            assert_eq!(get_class_icon(hwnd, GCLP_HICON), class_big);
+            assert_eq!(get_class_icon(hwnd, GCLP_HICONSM), class_small);
+
+            DestroyWindow(hwnd);
+            UnregisterClassW(class_name.as_ptr(), hinstance);
+            for &raw in cache.0.lock().unwrap_or_else(|e| e.into_inner()).values() {
+                DestroyIcon(raw as HICON);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn notify_exe_icon_updated_does_not_pollute_com_as_mta() {
+        use super::notify_exe_icon_updated;
+        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+
+        let handle = std::thread::Builder::new()
+            .name("test-win-shchangenotify".into())
+            .spawn(|| {
+                notify_exe_icon_updated();
+                let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+                assert_ne!(hr, RPC_E_CHANGED_MODE, "SHChangeNotify 不能把调用线程污染成 MTA");
+                if hr.is_ok() {
+                    unsafe {
+                        CoUninitialize();
+                    }
+                }
+            })
+            .expect("创建测试线程失败");
+        handle.join().expect("SHChangeNotify 测试线程 panic");
     }
 }
