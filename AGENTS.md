@@ -54,7 +54,7 @@
 写好功能后，端到端测试在 GitHub Actions 上跑，在 Windows 上开发时也一样。本机的 `npm run e2e` 会弹出测试版的窗口、抢前台、模拟键盘鼠标，打断用户在这台电脑上正在做的事；用户用着电脑时结果也不可靠（窗口被最小化、拿不到前台）。
 
 - 本机只跑不弹窗的检查：`npm run lint`、`npm test`、`npm run build`、`cd src-tauri && cargo test`
-- 提交后推到功能分支（不是 main），CI 和 E2E 推送后自动跑（CI 约 3 分钟；E2E 分成 4 组同时跑，约 8 分钟；分支拿不到 main 的 Rust 编译缓存时两个各多 2～3 分钟。改动的文件全是根目录的 `.md`、`docs/`、`.vscode/`、`release.yml` 时两个都不跑，也就没有结果可等）：`gh run list --branch <分支>` 看进度，`gh run view <编号> --log` 看结果，没通过的修了再推；只重跑几个套件用 `gh workflow run e2e.yml --ref <分支> -f suites="tabs hidedone"`（同一分支推送触发的 E2E 还在跑时别派，会把它挤掉）。都通过后合进 main（见上面的「每次改动」）
+- 提交后推到功能分支（不是 main），CI 和 E2E 推送后自动跑（CI 约 1～2 分钟；E2E 拆出单次构建后分成 8 组同时跑，约 4 分钟；分支拿不到 main 的 Rust 编译缓存时两个各多 2～3 分钟。改动的文件全是根目录的 `.md`、`docs/`、`.vscode/`、`release.yml` 时两个都不跑，也就没有结果可等）：`gh run list --branch <分支>` 看进度，`gh run view <编号> --log` 看结果，没通过的修了再推；只重跑几个套件用 `gh workflow run e2e.yml --ref <分支> -f suites="tabs hidedone"`（同一分支推送触发的 E2E 还在跑时别派，会把它挤掉）。都通过后合进 main（见上面的「每次改动」）
 - 在本机跑 `npm run e2e`、启动测试版程序截图或调试之前，先问用户（比如 GitHub 上重现不了、要看着窗口查的时候）
 
 ## 分支要短，尽早合进 main
@@ -91,7 +91,7 @@
    git tag "v$v"
    git push origin main "v$v"
    ```
-5. 盯着发布跑完（约 6～10 分钟）：用 `gh run list --workflow Release --limit 3` 找到这次的运行编号，写一个循环在后台每分钟查一次 `gh run view <编号> --json status,conclusion`，等它结束（Release 运行里有两个任务：打包发布的 build，和把版本号最大的标成 Latest 的 latest，要两个都结束）。`gh` 等联网命令要走用户 shell 里的代理，`gh` 用不了时轮询 Actions 页面（这两点见用户级的说明）
+5. 盯着发布跑完（有缓存约 3～4 分钟，无缓存约 5～6 分钟）：用 `gh run list --workflow Release --limit 3` 找到这次的运行编号，写一个循环在后台每分钟查一次 `gh run view <编号> --json status,conclusion`，等它结束（Release 运行里有两个任务：打包发布的 build，和把版本号最大的标成 Latest 的 latest，要两个都结束）。`gh` 等联网命令要走用户 shell 里的代理，`gh` 用不了时轮询 Actions 页面（这两点见用户级的说明）
 6. 跑完后核对：`gh release view "v$v"` 里要有 `TodoList_<版本>_x64-setup.exe` 和 `latest.json` 两个附件，说明和第 3 步预览的一样；`gh release list --limit 3` 里它标着 Latest。最后告诉用户：安装包在 Linux 上没有试装过，要到 Windows 上装一下，或者等已经装着的软件提示更新时验证
 7. 失败时：
    - 「检查版本号」那一步失败：说明 tag 和 `tauri.conf.json` 里的版本号对不上，多半是忘了改版本号或者改漏了。这时 tag 已经推上去了，删掉重打会改动别人已经拉到的东西，所以先问用户再动
