@@ -4,7 +4,7 @@
 // 单实例、WebView2 缓存、窗口位置、开机启动项都分开。数据放在 %TEMP%\todolist-e2e\data，不碰真实数据。
 // 程序是 debug 构建，前端从 Vite 开发服务器（:1420）加载，测试里可以 import 页面用的模块（如替换 api 的方法）
 
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -51,10 +51,14 @@ function testConfig() {
   return { identifier: IDENTIFIER, productName: PRODUCT, app: { windows }, plugins: { updater } };
 }
 
-/** 构建测试版（增量构建，没改 Rust 代码时几秒） */
+/** 构建测试版（增量构建，没改 Rust 代码时几秒；本地缓存齐全时加 --offline 跳过校验稀疏索引） */
 export function build() {
-  console.log("构建测试版程序…");
-  execFileSync("cargo", ["build", "--manifest-path", join(ROOT, "src-tauri", "Cargo.toml"), "--target-dir", TARGET_DIR], {
+  const manifest = join(ROOT, "src-tauri", "Cargo.toml");
+  const offline =
+    spawnSync("cargo", ["fetch", "--manifest-path", manifest, "--locked", "--offline"], { stdio: "ignore" }).status === 0;
+  console.log(offline ? "构建测试版程序（--offline）…" : "构建测试版程序…");
+  const args = ["build", "--manifest-path", manifest, "--target-dir", TARGET_DIR, ...(offline ? ["--offline"] : [])];
+  execFileSync("cargo", args, {
     stdio: "inherit",
     env: { ...process.env, TAURI_CONFIG: JSON.stringify(testConfig()) },
   });

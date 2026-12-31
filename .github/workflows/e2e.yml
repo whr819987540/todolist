@@ -1,4 +1,5 @@
 # 在 GitHub 的 Windows 机器上跑端到端测试（npm run e2e，见 README.md「端到端测试（Windows）」）
+# 拆成 build（单次构建测试版 exe）和 e2e（8 组并行复用该 exe，不再各自装 Rust、恢复 500MB 缓存和重复编译）
 name: E2E
 
 on:
@@ -19,7 +20,7 @@ on:
         description: 只跑这几个套件（空格分开，空着跑全部）
         required: false
         default: ""
-  # 每周两次在 main 上定时跑，免得 Rust 的编译缓存放过 7 天被删掉（见 ci.yml 的同一处，改的时候两边一起改）
+  # 每周两次在 main 上定时跑，免得 Rust 和 node_modules 缓存放过 7 天被删掉（见 ci.yml 的同一处，改的时候两边一起改）
   schedule:
     - cron: "0 18 * * 0,3"
 
@@ -29,34 +30,132 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # 只构建一次测试版程序（src-tauri/target/e2e/debug/todo-list.exe），供下游所有分片复用；
+  # e2e/run.mjs --build-only 只用 Node 内置模块和 cargo，不需要 setup-node 和 npm ci
+  build:
+    name: build
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: 排除 Defender 扫描
+        shell: pwsh
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
+          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $cargoHome) | Where-Object { $_ }
+          try {
+            Add-MpPreference -ExclusionPath $paths -ErrorAction Stop
+          } catch {
+            Write-Warning "跳过 Defender 排除：$($_.Exception.Message)"
+          }
+
+      - uses: actions/checkout@v5
+
+      - name: 准备 Rust 环境与链接器
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+          $cmd = Get-Command lld-link -ErrorAction SilentlyContinue
+          if ($cmd) {
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "使用链接器：$($cmd.Source)"
+          } else {
+            $found = @(
+              "C:\Program Files\LLVM\bin\lld-link.exe",
+              "C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\Llvm\x64\bin\lld-link.exe"
+            ) | ForEach-Object { Get-Item $_ -ErrorAction SilentlyContinue } | Select-Object -First 1 -ExpandProperty FullName
+            if ($found) {
+              "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$found" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              Write-Host "使用链接器：$found"
+            } else {
+              Write-Host "未找到 lld-link，使用默认 MSVC link.exe"
+            }
+          }
+
+      # 测试版构建在 src-tauri/target/e2e（和 CI 的 cargo test 分开）；只在 main 上存，分支复用 main 的缓存
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target/e2e
+          prefix-key: v0-rust-e2e
+          add-job-id-key: false
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: 构建测试版程序
+        shell: pwsh
+        run: |
+          node e2e/run.mjs --build-only
+          Get-Item src-tauri/target/e2e/debug/todo-list.exe | Select-Object FullName, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: e2e-bin
+          path: |
+            src-tauri/target/e2e/debug/todo-list.exe
+            src-tauri/target/e2e/debug/*.dll
+          retention-days: 1
+          if-no-files-found: error
+
   e2e:
-    # 套件分成 4 组，在 4 台机器上同时跑（run.mjs 的 --shard 按估计的耗时分，每个套件正好在一组里），
-    # 一个接一个跑要 20 分钟；每组各自装依赖、构建测试版。手动只跑几个套件时一组就够。
+    # 套件分成 8 组，在 8 台机器上同时跑（run.mjs 的 --shard 按估计的耗时分，每个套件正好在一组里），
+    # 直接下载 build 任务编好的测试版 exe（--no-build），不再各自装 Rust 和编译。手动只跑几个套件时一组就够。
     # 任务名里不能有 /：gh run view --log 按任务名在日志的压缩包里找，带 / 的找不到，什么都不打出来
     name: e2e (${{ matrix.shard }} of ${{ strategy.job-total }})
+    needs: build
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(inputs.suites && '[1]' || '[1, 2, 3, 4]') }}
+        shard: ${{ fromJSON(inputs.suites && '[1]' || '[1, 2, 3, 4, 5, 6, 7, 8]') }}
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     steps:
+      - name: 排除 Defender 扫描
+        shell: pwsh
+        run: |
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            $env:RUNNER_TEMP,
+            $env:TEMP,
+            "$env:LOCALAPPDATA\npm-cache",
+            "$env:APPDATA\npm-cache"
+          ) | Where-Object { $_ }
+          try {
+            Add-MpPreference -ExclusionPath $paths -ErrorAction Stop
+          } catch {
+            Write-Warning "跳过 Defender 排除：$($_.Exception.Message)"
+          }
+
       - uses: actions/checkout@v5
 
       - uses: actions/setup-node@v5
         with:
           node-version: 24
-          cache: npm
 
-      - uses: dtolnay/rust-toolchain@stable
-
-      # 测试版构建在 src-tauri/target/e2e（和 CI 的 cargo test 分开）
-      - uses: Swatinem/rust-cache@v2
+      - name: 下载测试版程序
+        uses: actions/download-artifact@v4
         with:
-          workspaces: src-tauri -> target/e2e
-          cache-on-failure: true
-          # 只在 main 上存（同 ci.yml）；几组用的是同一份缓存，只让第 1 组存，不重复上传
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
+          name: e2e-bin
+          path: src-tauri/target/e2e/debug
+
+      # 直接按 package-lock.json 缓存 node_modules，跳过 Windows 上耗时 1 分钟的 npm ci；
+      # 未命中时只由第 1 组保存，避免 8 组重复上传（main 上存好后 release.yml 和其他分支也会直接命中）
+      - name: 恢复 node_modules 缓存
+        id: nm
+        uses: actions/cache/restore@v4
+        with:
+          path: node_modules
+          key: node-modules-${{ runner.os }}-${{ runner.arch }}-node24-${{ hashFiles('package-lock.json') }}
+
+      - name: 安装依赖
+        if: steps.nm.outputs.cache-hit != 'true'
+        run: npm ci --prefer-offline --no-audit --no-fund
+
+      - name: 保存 node_modules 缓存
+        if: steps.nm.outputs.cache-hit != 'true' && matrix.shard == 1
+        uses: actions/cache/save@v4
+        with:
+          path: node_modules
+          key: node-modules-${{ runner.os }}-${{ runner.arch }}-node24-${{ hashFiles('package-lock.json') }}
 
       # 记下机器的情况，测试没通过时对照
       - name: 环境
@@ -71,14 +170,11 @@ jobs:
           "屏幕：$([Windows.Forms.Screen]::PrimaryScreen.Bounds)"
           "explorer：$(@(Get-Process explorer -ErrorAction SilentlyContinue).Count) 个"
 
-      - name: 安装依赖
-        run: npm ci
-
-      # 等于 npm run e2e -- --shard=<组>/<几组> [套件…]；直接调 node，套件名一个个作为参数传过去
+      # 等于 npm run e2e -- --no-build --shard=<组>/<几组> [套件…]；直接调 node，套件名一个个作为参数传过去
       - name: 端到端测试
         env:
           SUITES: ${{ inputs.suites }}
-        run: node e2e/run.mjs --shard=${{ matrix.shard }}/${{ strategy.job-total }} @("$env:SUITES" -split '\s+' | Where-Object { $_ })
+        run: node e2e/run.mjs --no-build --shard=${{ matrix.shard }}/${{ strategy.job-total }} @("$env:SUITES" -split '\s+' | Where-Object { $_ })
 
       # 没通过时截一张整个桌面的图，看窗口当时的样子
       - name: 截屏

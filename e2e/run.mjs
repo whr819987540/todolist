@@ -2,9 +2,10 @@
 //
 //   npm run e2e                       全部套件
 //   npm run e2e -- quick recycle      只跑这几个
-//   npm run e2e -- --no-build         不重新构建（只改了前端时）
+//   npm run e2e -- --no-build         不重新构建（只改了前端或已预先构建时）
+//   npm run e2e -- --build-only       只构建测试版程序后退出（CI 拆出构建任务时用）
 //   npm run e2e -- --keep             跑完留着测试数据（%TEMP%\todolist-e2e\data）
-//   npm run e2e -- --shard=2/4        套件分成 4 组，只跑第 2 组（GitHub Actions 上几台机器同时跑，见 e2e.yml）
+//   npm run e2e -- --shard=2/8        套件分成 8 组，只跑第 2 组（GitHub Actions 上几台机器同时跑，见 e2e.yml）
 //
 // 详见 README.md 的「端到端测试（Windows）」
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -50,14 +51,14 @@ const SUITES = [
 ];
 
 /**
- * 每个套件在 GitHub 的 Windows 机器上大约跑几秒（连同启动测试版，2026-11 量的），只用来给 --shard 分组：
+ * 每个套件在 GitHub 的 Windows 机器上大约跑几秒（连同启动测试版，2026-12 量的），只用来给 --shard 分组：
  * 不准只是几组跑完的时间差得多一些，不会漏跑。新套件没写的按 30 秒算
  */
 const SECONDS = {
-  find: 19, search: 20, outline: 20, autostart: 19, startup: 34, desktops: 44, quick: 44, shortcuts: 29,
-  pin: 30, tags: 30, priority: 17, filter: 33, reorder: 25, batch: 36, recycle: 64, hidedone: 23,
-  subprojects: 48, projectorder: 49, tabs: 35, lists: 19, split: 68, conflict: 36, watch: 29, images: 22,
-  tables: 11, marks: 9, copy: 11, backup: 91, update: 66, history: 26, export: 54, regress: 83,
+  find: 22, search: 25, outline: 20, autostart: 22, startup: 39, desktops: 48, quick: 57, shortcuts: 43,
+  pin: 30, tags: 30, priority: 17, filter: 33, reorder: 24, batch: 37, recycle: 70, hidedone: 24,
+  subprojects: 48, projectorder: 49, tabs: 36, lists: 20, split: 77, conflict: 42, watch: 29, images: 23,
+  tables: 11, marks: 9, copy: 11, backup: 96, update: 69, history: 32, export: 59, regress: 64,
 };
 const seconds = (name) => SECONDS[name] ?? 30;
 
@@ -214,6 +215,10 @@ function makeContext() {
 }
 
 async function main() {
+  if (argv.includes("--build-only")) {
+    app.build();
+    return;
+  }
   if (shard) {
     const total = toRun.reduce((s, name) => s + seconds(name), 0);
     console.log(`第 ${shard[1]} / ${shard[2]} 组（约 ${Math.round(total / 60)} 分钟）：${toRun.join("、") || "没有套件"}`);
